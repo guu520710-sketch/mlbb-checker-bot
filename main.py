@@ -27,14 +27,9 @@ if not OWNER_ID_RAW.isdigit():
 
 OWNER_ID = int(OWNER_ID_RAW)
 
-# API Configuration
+# ALU API Configuration (aluu.in)
 ALU_API_KEY = os.getenv("ALU_API_KEY", "").strip()
 ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").strip()
-ISAN_API_URL = "https://api.isan.eu.org/nickname/ml"
-
-# Web Checker Button Links
-SYNN_CHECKER_URL = "https://synnmlbb.com/ml-checker"
-REDX_CHECKER_URL = "https://redxgame.com/tools/mobile-legends-id-checker"
 
 # Myanmar Standard Time (UTC +06:30)
 MMT_TZ = timezone(timedelta(hours=6, minutes=30))
@@ -46,7 +41,6 @@ PREMIUM_EMOJIS = {
     "id": ("5368324170671202286", "🆔"),
     "user": ("5368324170671202286", "👤"),
     "region": ("5368324170671202286", "🌍"),
-    "bonus": ("5368324170671202286", "💎"),
     "time": ("5368324170671202286", "🕒"),
     "ok": ("5368324170671202286", "✅"),
     "no": ("5368324170671202286", "❌"),
@@ -102,12 +96,23 @@ def extract_id_server(text: str):
     return None, None
 
 
-def build_web_checker_markup() -> types.InlineKeyboardMarkup:
-    """Weekly Pass Limit နှင့် Region စစ်ရန် Web Checker ခလုတ်များ"""
+def build_copy_markup(plain_receipt: str):
+    """ပြေစာကို တစ်ချက်နှိပ်ပြီး Copy ကူးနိုင်သော Inline Button တည်ဆောက်ပေးသည်"""
+    # Telegram CopyTextButton သည် စာလုံးရေ 256 လုံးအထိသာ လက်ခံသည်
+    safe_copy_text = plain_receipt.strip()[:256]
+    if not safe_copy_text:
+        return None
+
+    if not hasattr(types, "CopyTextButton"):
+        print("⚠️ pyTelegramBotAPI version အဟောင်းဖြစ်နေပါသည်။ Copy button ရရန် upgrade လုပ်ပါ။", flush=True)
+        return None
+
     markup = types.InlineKeyboardMarkup()
-    markup.row(
-        types.InlineKeyboardButton("🎫 Weekly Pass & 2x စစ်ရန်", url=SYNN_CHECKER_URL),
-        types.InlineKeyboardButton("🌍 Region စစ်ရန်", url=REDX_CHECKER_URL),
+    markup.add(
+        types.InlineKeyboardButton(
+            text="📋 ပြေစာ Copy ကူးရန်",
+            copy_text=types.CopyTextButton(text=safe_copy_text),
+        )
     )
     return markup
 
@@ -148,43 +153,17 @@ def send_access_gate(message: types.Message) -> None:
 
 
 # ==========================================
-# MLBB API CHECKERS (ALU API + ISAN BACKUP)
+# ALU API CHECKER
 # ==========================================
-def format_bonus_info(raw_bonus) -> str:
-    """ALU API မှ ပြန်လာသော First Top-up / Bonus အချက်အလက်ကို ဖတ်ရလွယ်အောင် ပြင်ပေးသည်"""
-    if not raw_bonus:
-        return ""
-    if isinstance(raw_bonus, str):
-        return raw_bonus
-    if isinstance(raw_bonus, dict):
-        parts = []
-        for k, v in raw_bonus.items():
-            if isinstance(v, bool):
-                parts.append(f"{k}: {'✅' if v else '❌'}")
-            else:
-                parts.append(f"{k}: {v}")
-        return ", ".join(parts[:6])
-    if isinstance(raw_bonus, list):
-        parts = []
-        for item in raw_bonus[:6]:
-            if isinstance(item, dict):
-                label = item.get("title") or item.get("name") or item.get("pack") or item.get("diamonds")
-                avail = item.get("available")
-                if avail is None:
-                    avail = item.get("status")
-                if label is not None:
-                    mark = "✅" if avail in (True, "available", "ok", 1) else ("❌" if avail in (False, "used", 0) else str(avail or ""))
-                    parts.append(f"{label} {mark}".strip())
-            else:
-                parts.append(str(item))
-        return ", ".join(parts)
-    return str(raw_bonus)
-
-
-def check_via_alu(user_id: str, server_id: str) -> dict:
-    """Primary: ALU API (Nickname + Region + First Top-up Bonus)"""
+def check_via_alu(user_id: str, server_id: str, caller_is_owner: bool = False) -> dict:
+    """ALU API (aluu.in) မှတစ်ဆင့် MLBB Nickname နှင့် Region/Country စစ်ဆေးခြင်း"""
     if not ALU_API_KEY:
-        return {"ok": False, "fallback": True, "reason": "ALU_API_KEY မထည့်ရသေးပါ"}
+        err = (
+            "ALU_API_KEY မထည့်ရသေးပါ။ Bot-Hosting Environment tab တွင် ALU_API_KEY ထည့်ပေးပါ။"
+            if caller_is_owner
+            else "API ပြင်ဆင်မှု မပြီးသေးပါ။ Owner ထံ ဆက်သွယ်ပေးပါ။"
+        )
+        return {"ok": False, "error": err}
 
     params = {"user_id": user_id, "server_id": server_id}
     headers = {
@@ -194,20 +173,42 @@ def check_via_alu(user_id: str, server_id: str) -> dict:
     }
 
     try:
-        resp = requests.get(ALU_API_URL, params=params, headers=headers, timeout=12)
+        resp = requests.get(ALU_API_URL, params=params, headers=headers, timeout=15)
         data = resp.json() if resp.content else {}
-    except Exception as e:
-        return {"ok": False, "fallback": True, "reason": f"ALU connection error: {e}"}
+    except requests.exceptions.Timeout:
+        return {"ok": False, "error": "ALU Server ချိတ်ဆက်မှု ကြာနေပါတယ် (Timeout)။ ခဏနေမှ ပြန်စမ်းပါ။"}
+    except requests.exceptions.RequestException as e:
+        return {"ok": False, "error": f"ALU API ချိတ်ဆက်မရပါ: {e}"}
+    except ValueError:
+        return {"ok": False, "error": "API မှ ပြန်လာသော data format မမှန်ပါ။"}
 
     if not isinstance(data, dict):
-        return {"ok": False, "fallback": True, "reason": "ALU invalid JSON"}
+        return {"ok": False, "error": "API မှ မမှန်ကန်သော အချက်အလက် ပြန်လာပါသည်။"}
 
-    # Quota ပြည့်ခြင်း၊ IP Whitelist မပါခြင်း သို့မဟုတ် Auth error ဖြစ်လျှင် Backup ကို ပြောင်းမည်
-    if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
-        msg = data.get("message") or f"HTTP {resp.status_code}"
-        seen_ip = data.get("ip")
-        reason = f"{msg} (IP: {seen_ip})" if seen_ip else msg
-        return {"ok": False, "fallback": True, "reason": reason, "raw": data}
+    # HTTP Error Status များ စစ်ဆေးခြင်း
+    if resp.status_code == 401:
+        err = "ALU_API_KEY မမှန်ပါ။ aluu.in Profile မှ Key ကို ပြန်စစ်ပါ။" if caller_is_owner else "API ချိတ်ဆက်မှု အမှားဖြစ်နေပါသည်။"
+        return {"ok": False, "error": err, "raw": data}
+
+    if resp.status_code == 403:
+        seen_ip = data.get("ip", "")
+        if caller_is_owner:
+            ip_hint = f"\nWhitelist ထည့်ရမည့် IP: {seen_ip}" if seen_ip else ""
+            err = f"ALU IP Whitelist မပါသေးပါ ({data.get('message', '403 Forbidden')})။{ip_hint}"
+        else:
+            err = "API ခွင့်ပြုချက် ပြဿနာဖြစ်နေပါသည်။ Owner ထံ အကြောင်းကြားပေးပါ။"
+        return {"ok": False, "error": err, "raw": data}
+
+    if resp.status_code == 429:
+        return {
+            "ok": False,
+            "error": "ယနေ့အတွက် ALU API စစ်ဆေးခွင့် Limit ပြည့်သွားပါပြီ။ မနက်ဖြန်မှ ပြန်စမ်းပါ။",
+            "raw": data,
+        }
+
+    if resp.status_code >= 400:
+        msg = data.get("message") or f"API Error (HTTP {resp.status_code})"
+        return {"ok": False, "error": str(msg), "raw": data}
 
     payload = data.get("data") if isinstance(data.get("data"), dict) else data
     nickname = (
@@ -222,96 +223,26 @@ def check_via_alu(user_id: str, server_id: str) -> dict:
     )
 
     if not nickname:
-        # အကောင့်မတွေ့ခြင်း ဟုတ်/မဟုတ် စစ်ပြီး Backup ဖြင့် တစ်ချက်ထပ်တိုက်စစ်မည်
-        return {
-            "ok": False,
-            "fallback": True,
-            "reason": data.get("message") or "ALU တွင် အကောင့်မတွေ့ပါ",
-            "raw": data,
-        }
+        msg = data.get("message") or "အကောင့်ရှာမတွေ့ပါ။ User ID နဲ့ Server ID ကို ပြန်စစ်ပေးပါ။"
+        return {"ok": False, "error": str(msg), "raw": data}
 
     region = (
-        payload.get("region")
-        or payload.get("country")
+        payload.get("country")
+        or payload.get("region")
         or payload.get("country_code")
         or payload.get("server_region")
-        or data.get("region")
         or data.get("country")
-        or ""
+        or data.get("region")
+        or "-"
     )
-
-    bonus_raw = (
-        payload.get("bonus")
-        or payload.get("first_recharge")
-        or payload.get("first_topup")
-        or payload.get("double_diamond")
-        or payload.get("bonuses")
-        or data.get("bonus")
-    )
-    bonus_str = format_bonus_info(bonus_raw)
 
     return {
         "ok": True,
-        "source": "ALU API",
         "user_id": user_id,
         "server_id": server_id,
         "nickname": str(nickname).strip(),
-        "region": str(region).strip() if region else "",
-        "bonus": bonus_str,
+        "region": str(region).strip(),
         "raw": data,
-    }
-
-
-def check_via_isan(user_id: str, server_id: str) -> dict:
-    """Backup: Isan API (100% Free, API Key မလို - Nickname)"""
-    params = {"id": user_id, "server": server_id}
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0",
-    }
-
-    try:
-        resp = requests.get(ISAN_API_URL, params=params, headers=headers, timeout=12)
-        data = resp.json() if resp.content else {}
-    except requests.exceptions.Timeout:
-        return {"ok": False, "error": "Server ချိတ်ဆက်မှု ကြာနေပါတယ် (Timeout)။ ခဏနေမှ ပြန်စမ်းပါ။"}
-    except Exception as e:
-        return {"ok": False, "error": f"Backup API ချိတ်ဆက်မရပါ: {e}"}
-
-    if not isinstance(data, dict):
-        return {"ok": False, "error": "API မှ ပြန်လာသော data format မမှန်ပါ။"}
-
-    nickname = data.get("name") or data.get("nickname")
-    if not data.get("success") or not nickname:
-        err = data.get("message") or "အကောင့်ရှာမတွေ့ပါ။ User ID နဲ့ Server ID ကို ပြန်စစ်ပေးပါ။"
-        return {"ok": False, "error": str(err), "raw": data}
-
-    return {
-        "ok": True,
-        "source": "Isan API (Backup)",
-        "user_id": user_id,
-        "server_id": server_id,
-        "nickname": str(nickname).strip(),
-        "region": "",
-        "bonus": "",
-        "raw": data,
-    }
-
-
-def check_mlbb_account(user_id: str, server_id: str) -> dict:
-    """ALU API ကို အရင်စစ်ပြီး မရပါက Isan API (Backup) ဖြင့် အလိုအလျောက် စစ်ပေးသည်"""
-    alu_res = check_via_alu(user_id, server_id)
-    if alu_res.get("ok"):
-        return alu_res
-
-    isan_res = check_via_isan(user_id, server_id)
-    if isan_res.get("ok"):
-        isan_res["alu_note"] = alu_res.get("reason", "")
-        return isan_res
-
-    return {
-        "ok": False,
-        "error": isan_res.get("error") or "အကောင့်ရှာမတွေ့ပါ။ User ID နဲ့ Server ID ကို ပြန်စစ်ပေးပါ။",
     }
 
 
@@ -426,7 +357,7 @@ def handle_myip(message: types.Message):
         bot.reply_to(
             message,
             f"🌐 <b>Server Public IP:</b> <code>{html.escape(ip)}</code>\n\n"
-            "ALU API (<code>aluu.in</code>) Profile ထဲက <b>IP Whitelist</b> မှာ ဒီ IP ကို ထည့်ထားပေးပါ။",
+            "<code>aluu.in</code> Profile ထဲက <b>IP Whitelist</b> မှာ ဒီ IP ကို ထည့်ထားပေးပါ။",
         )
     except Exception as e:
         bot.reply_to(message, f"IP ရှာမရပါ: <code>{html.escape(str(e))}</code>")
@@ -434,322 +365,5 @@ def handle_myip(message: types.Message):
 
 @bot.message_handler(commands=["debug"])
 def handle_debug(message: types.Message):
-    """Owner အတွက် ALU API နှင့် Isan API နှစ်ခုလုံး၏ Raw JSON စစ်ကြည့်ရန်"""
-    if not is_owner(message.from_user.id):
-        return
-
-    user_id, server_id = extract_id_server(message.text or "")
-    if not user_id or not server_id:
-        bot.reply_to(message, "ပုံစံ: <code>/debug 38893817 2064</code>")
-        return
-
-    wait_msg = bot.reply_to(message, "🔍 ALU API & Isan API နှစ်ခုလုံး စစ်ဆေးနေပါတယ်...")
-    alu_res = check_via_alu(user_id, server_id)
-    isan_res = check_via_isan(user_id, server_id)
-
-    summary = {
-        "alu_api_key_set": bool(ALU_API_KEY),
-        "alu": alu_res.get("raw") or alu_res.get("reason"),
-        "isan": isan_res.get("raw") or isan_res.get("error"),
-    }
-    pretty = json.dumps(summary, indent=2, ensure_ascii=False)[:3500]
-    bot.edit_message_text(
-        f"<b>API Debug Result:</b>\n<pre>{html.escape(pretty)}</pre>",
-        chat_id=message.chat.id,
-        message_id=wait_msg.message_id,
-    )
-
-
-@bot.message_handler(commands=["broadcast"])
-def handle_broadcast(message: types.Message):
-    if not is_owner(message.from_user.id):
-        bot.reply_to(message, f"{pe('no')} ဒီ command ကို Owner ပဲ သုံးလို့ရပါတယ်။")
-        return
-
-    user_ids = db.get_all_user_ids()
-    if not user_ids:
-        bot.reply_to(message, "Database ထဲမှာ User မရှိသေးပါ။")
-        return
-
-    reply_msg = message.reply_to_message
-    text_body = None
-    adjusted_entities = None
-
-    if not reply_msg:
-        match = re.match(r"^/broadcast(?:@\w+)?\s+", message.text or "")
-        if not match:
-            bot.reply_to(
-                message,
-                f"{pe('megaphone')} <b>Broadcast အသုံးပြုနည်း (Owner Only)</b>\n\n"
-                "၁။ ပုံ/ဗီဒီယို/Premium Emoji ပါတဲ့ မည်သည့် Message ကိုမဆို <b>Reply</b> ထောက်ပြီး <code>/broadcast</code> ရိုက်ပါ။\n"
-                "၂။ သို့မဟုတ် <code>/broadcast မင်္ဂလာပါ</code> လို့ တိုက်ရိုက်ရိုက်ပို့ပါ။",
-            )
-            return
-
-        prefix_len = len(match.group(0))
-        text_body = message.text[prefix_len:]
-        if message.entities:
-            adjusted_entities = []
-            for ent in message.entities:
-                if ent.offset >= prefix_len:
-                    adjusted_entities.append(
-                        types.MessageEntity(
-                            type=ent.type,
-                            offset=ent.offset - prefix_len,
-                            length=ent.length,
-                            url=ent.url,
-                            user=ent.user,
-                            language=ent.language,
-                            custom_emoji_id=ent.custom_emoji_id,
-                        )
-                    )
-
-    status_msg = bot.reply_to(
-        message,
-        f"{pe('megaphone')} User <b>{len(user_ids)}</b> ယောက်ဆီ Broadcast စတင်ပို့နေပါပြီ...",
-    )
-
-    success = 0
-    failed = 0
-
-    for uid in user_ids:
-        try:
-            if reply_msg:
-                bot.copy_message(
-                    chat_id=uid,
-                    from_chat_id=message.chat.id,
-                    message_id=reply_msg.message_id,
-                )
-            else:
-                bot.send_message(
-                    chat_id=uid,
-                    text=text_body,
-                    entities=adjusted_entities,
-                    parse_mode=None,
-                )
-            success += 1
-        except Exception:
-            failed += 1
-        time.sleep(0.05)
-
-    bot.edit_message_text(
-        f"{pe('megaphone')} <b>Broadcast ပြီးဆုံးပါပြီ</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"👥 <b>စုစုပေါင်း:</b> {len(user_ids)}\n"
-        f"{pe('ok')} <b>အောင်မြင်:</b> {success}\n"
-        f"{pe('no')} <b>မအောင်မြင်/Blocked:</b> {failed}\n"
-        f"{pe('time')} <b>Time:</b> <code>{now_mmt_str()}</code>",
-        chat_id=message.chat.id,
-        message_id=status_msg.message_id,
-    )
-
-
-@bot.message_handler(commands=["stats"])
-def handle_stats(message: types.Message):
-    if not is_owner(message.from_user.id):
-        return
-    s = db.get_stats()
-    alu_state = "✅ ချိတ်ထားပြီး" if ALU_API_KEY else "⚪ မထည့်ရသေး (Isan Backup သုံးနေ)"
-    bot.reply_to(
-        message,
-        f"{pe('game')} <b>Bot User စာရင်း</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"👥 စုစုပေါင်း: <b>{s['total']}</b>\n"
-        f"{pe('ok')} ခွင့်ပြုပြီး (Approved): <b>{s['approved']}</b>\n"
-        f"⏳ စောင့်ဆိုင်းဆဲ (Pending): <b>{s['pending']}</b>\n"
-        f"{pe('no')} ငြင်းပယ်ပြီး (Rejected): <b>{s['rejected']}</b>\n"
-        f"🔑 <b>ALU API:</b> {alu_state}",
-    )
-
-
-@bot.message_handler(commands=["pending"])
-def handle_pending(message: types.Message):
-    if not is_owner(message.from_user.id):
-        return
-    rows = db.get_users_by_status("pending")
-    if not rows:
-        bot.reply_to(message, "ခွင့်ပြုချက်စောင့်နေသူ မရှိပါ။")
-        return
-
-    lines = ["<b>⏳ ခွင့်ပြုချက် စောင့်ဆိုင်းနေသူများ</b>\n"]
-    for uid, uname, fname in rows[:30]:
-        u_str = f"@{uname}" if uname else "-"
-        lines.append(f"• {html.escape(fname)} ({html.escape(u_str)}) — <code>{uid}</code>")
-    lines.append("\nခွင့်ပြုရန်: <code>/approve USER_ID</code>")
-    bot.reply_to(message, "\n".join(lines))
-
-
-@bot.message_handler(commands=["approve", "revoke"])
-def handle_manual_access(message: types.Message):
-    if not is_owner(message.from_user.id):
-        return
-
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        bot.reply_to(
-            message,
-            "ပုံစံ: <code>/approve 123456789</code> သို့မဟုတ် <code>/revoke 123456789</code>",
-        )
-        return
-
-    target_id = int(parts[1])
-    cmd = parts[0].lstrip("/").split("@")[0]
-
-    if cmd == "approve":
-        db.set_user_status(target_id, "approved")
-        bot.reply_to(message, f"{pe('ok')} User <code>{target_id}</code> ကို အသုံးပြုခွင့် ပေးလိုက်ပါပြီ။")
-        try:
-            bot.send_message(target_id, f"{pe('ok')} Owner က သင့်ကို Bot အသုံးပြုခွင့် ပေးလိုက်ပါပြီ။")
-        except Exception:
-            pass
-    else:
-        db.set_user_status(target_id, "rejected")
-        bot.reply_to(message, f"{pe('no')} User <code>{target_id}</code> ၏ အသုံးပြုခွင့်ကို ရုပ်သိမ်းလိုက်ပါပြီ။")
-
-
-@bot.message_handler(commands=["emojiid"])
-def handle_emoji_id(message: types.Message):
-    """Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး /emojiid ရိုက်ရင် ID ထုတ်ပေးသည်"""
-    if not is_owner(message.from_user.id):
-        return
-
-    target = message.reply_to_message or message
-    entities = target.entities or target.caption_entities or []
-    found = [e.custom_emoji_id for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
-
-    if not found:
-        bot.reply_to(
-            message,
-            "Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး <code>/emojiid</code> လို့ ရိုက်ပါ။",
-        )
-        return
-
-    lines = ["<b>✨ တွေ့ရှိသော Premium Emoji IDs:</b>"]
-    for eid in found:
-        lines.append(f"• <code>{eid}</code>")
-    bot.reply_to(message, "\n".join(lines))
-
-
-# ==========================================
-# USER COMMANDS & MLBB CHECKER
-# ==========================================
-@bot.message_handler(commands=["start", "help"])
-def handle_start(message: types.Message):
-    register_user(message.from_user)
-
-    if not is_allowed(message.from_user.id):
-        send_access_gate(message)
-        return
-
-    text = (
-        f"{pe('game')} <b>MLBB ID Checker Bot</b>\n\n"
-        "စစ်ဆေးရန် User ID နဲ့ Server ID ကို အောက်ပါပုံစံအတိုင်း ပို့ပေးပါ:\n"
-        "• <code>/check 123456789 1234</code>\n"
-        "• <code>123456789 (1234)</code>\n"
-        "• <code>123456789 1234</code>"
-    )
-
-    if is_owner(message.from_user.id):
-        text += (
-            "\n\n<b>👑 Owner Commands:</b>\n"
-            "• <code>/broadcast</code> — User အားလုံးဆီ စာ/မီဒီယာ ပို့ရန်\n"
-            "• <code>/stats</code> — User စာရင်းနှင့် API Status ကြည့်ရန်\n"
-            "• <code>/pending</code> — ခွင့်ပြုချက်စောင့်နေသူများ ကြည့်ရန်\n"
-            "• <code>/approve ID</code> / <code>/revoke ID</code>\n"
-            "• <code>/emojiid</code> — Premium Emoji ID ရှာရန်\n"
-            "• <code>/myip</code> — ALU IP Whitelist အတွက် Server IP ကြည့်ရန်\n"
-            "• <code>/debug ID SERVER</code> — API Response စစ်ရန်"
-        )
-
-    bot.reply_to(message, text, reply_markup=build_web_checker_markup())
-
-
-@bot.message_handler(commands=["check"])
-def handle_check_command(message: types.Message):
-    process_check(message)
-
-
-@bot.message_handler(func=lambda m: m.text is not None and not m.text.startswith("/"))
-def handle_plain_text(message: types.Message):
-    register_user(message.from_user)
-    user_id, server_id = extract_id_server(message.text)
-    if user_id and server_id:
-        process_check(message)
-
-
-def process_check(message: types.Message):
-    uid = message.from_user.id
-    register_user(message.from_user)
-
-    if not is_allowed(uid):
-        send_access_gate(message)
-        return
-
-    if not is_owner(uid):
-        now = time.time()
-        if now - user_cooldown.get(uid, 0) < COOLDOWN_SECONDS:
-            bot.reply_to(message, "ခဏစောင့်ပြီးမှ ထပ်စစ်ပေးပါ ⏳")
-            return
-        user_cooldown[uid] = now
-
-    user_id, server_id = extract_id_server(message.text or "")
-    if not user_id or not server_id:
-        bot.reply_to(
-            message,
-            "ပုံစံမမှန်ပါ။ ဥပမာ: <code>/check 123456789 1234</code> လို့ ရိုက်ထည့်ပါ။",
-        )
-        return
-
-    wait_msg = bot.reply_to(message, f"{pe('search')} စစ်ဆေးနေပါတယ်...")
-    result = check_mlbb_account(user_id, server_id)
-
-    if not result["ok"]:
-        bot.edit_message_text(
-            f"⚠️ {html.escape(result['error'])}",
-            chat_id=message.chat.id,
-            message_id=wait_msg.message_id,
-            reply_markup=build_web_checker_markup(),
-        )
-        return
-
-    safe_nick = html.escape(str(result["nickname"]))
-    region_val = (
-        f"<code>{html.escape(result['region'])}</code>"
-        if result.get("region")
-        else "<i>အောက်က Region ခလုတ်တွင် စစ်ပါ</i>"
-    )
-
-    lines = [
-        f"{pe('game')} <b>MLBB Account Receipt</b>",
-        "━━━━━━━━━━━━━━━━━━",
-        f"{pe('id')} <b>User ID:</b> <code>{result['user_id']} ({result['server_id']})</code>",
-        f"{pe('user')} <b>Nickname:</b> <code>{safe_nick}</code>",
-        f"{pe('region')} <b>Region:</b> {region_val}",
-    ]
-
-    if result.get("bonus"):
-        lines.append(f"{pe('bonus')} <b>2x Bonus:</b> <code>{html.escape(result['bonus'])}</code>")
-
-    lines.extend(
-        [
-            "━━━━━━━━━━━━━━━━━━",
-            f"{pe('time')} <b>Date &amp; Time:</b> <code>{now_mmt_str()}</code>",
-            f"⚡ <b>Source:</b> <code>{html.escape(result['source'])}</code>",
-        ]
-    )
-
-    bot.edit_message_text(
-        "\n".join(lines),
-        chat_id=message.chat.id,
-        message_id=wait_msg.message_id,
-        reply_markup=build_web_checker_markup(),
-    )
-
-
-# ==========================================
-# ENTRY POINT
-# ==========================================
-if __name__ == "__main__":
-    db.init_db()
-    print("✅ MLBB Checker Bot (ALU + Isan Backup) is running...", flush=True)
-    bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
+    """Owner အတွက် ALU API ၏ Raw JSON စစ်ကြည့်ရန်"""
+    if not is_owner(
