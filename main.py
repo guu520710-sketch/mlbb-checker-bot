@@ -29,7 +29,28 @@ OWNER_ID = int(OWNER_ID_RAW)
 # MLBB Checker API (Default: MobaPay Internal API)
 API_URL = os.getenv("CHECKER_API_URL", "https://api.mobapay.com/api/app_shop").strip()
 API_KEY = os.getenv("CHECKER_API_KEY", "").strip()
-API_COUNTRY = os.getenv("CHECKER_COUNTRY", "MY").strip()  # MY, TH, PH, ID, SG စသည်
+ENV_COUNTRY = os.getenv("CHECKER_COUNTRY", "").strip().upper()
+ENV_SHOP_ID = os.getenv("CHECKER_SHOP_ID", "").strip()
+
+# MobaPay တွင် ဖွင့်နေသော ဆိုင်ကို Auto ရှာမည့် စာရင်း
+SHOP_CANDIDATES = [
+    ("ID", ""),
+    ("ID", "1001"),
+    ("SG", ""),
+    ("SG", "1001"),
+    ("PH", ""),
+    ("PH", "1001"),
+    ("MY", ""),
+    ("BR", ""),
+    ("BR", "1001"),
+    ("RU", ""),
+    ("RU", "1001"),
+    ("US", ""),
+    ("US", "1001"),
+    ("TH", ""),
+    ("TH", "1001"),
+]
+WORKING_SHOP = None  # အလုပ်လုပ်သော (country, shop_id) ကို မှတ်ထားရန်
 
 # Telegram Premium Emoji IDs
 PREMIUM_EMOJIS = {
@@ -120,18 +141,20 @@ def send_access_gate(message: types.Message) -> None:
     )
 
 
-def fetch_mobapay_raw(user_id: str, server_id: str) -> dict:
-    """MobaPay API သို့ တိုက်ရိုက် request ပို့ပြီး raw response ပြန်ပေးသည်"""
+def fetch_mobapay_once(user_id: str, server_id: str, country: str, shop_id: str) -> dict:
+    """MobaPay API သို့ region/shop တစ်ခုချင်းစီအလိုက် request ပို့သည်"""
     params = {
         "app_id": "100000",
-        "game_user_key": "user_id",
-        "game_server_key": "server_id",
+        "game_userkey": user_id,
+        "game_serverkey": server_id,
         "user_id": user_id,
         "server_id": server_id,
-        "country": API_COUNTRY,
+        "country": country,
         "language": "en",
-        "shop_id": "1001",
     }
+    if shop_id:
+        params["shop_id"] = shop_id
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         "Accept": "application/json, text/plain, */*",
@@ -141,9 +164,57 @@ def fetch_mobapay_raw(user_id: str, server_id: str) -> dict:
     if API_KEY:
         headers["x-api-key"] = API_KEY
 
-    resp = requests.get(API_URL, params=params, headers=headers, timeout=15)
+    resp = requests.get(API_URL, params=params, headers=headers, timeout=8)
     resp.raise_for_status()
     return resp.json()
+
+
+def fetch_mobapay_auto(user_id: str, server_id: str) -> dict:
+    """ဖွင့်နေသော MobaPay shop ကို အလိုအလျောက် ရှာဖွေပြီး data ပြန်ပေးသည်"""
+    global WORKING_SHOP
+
+    candidates = []
+    if WORKING_SHOP:
+        candidates.append(WORKING_SHOP)
+    if ENV_COUNTRY:
+        candidates.append((ENV_COUNTRY, ENV_SHOP_ID))
+    for pair in SHOP_CANDIDATES:
+        if pair not in candidates:
+            candidates.append(pair)
+
+    attempts = []
+    last_data = {}
+    last_pair = candidates[0]
+
+    for country, shop_id in candidates:
+        last_pair = (country, shop_id)
+        try:
+            raw = fetch_mobapay_once(user_id, server_id, country, shop_id)
+        except Exception as e:
+            attempts.append(f"{country}/{shop_id or 'none'}: ERR {type(e).__name__}")
+            continue
+
+        last_data = raw if isinstance(raw, dict) else {}
+        code = last_data.get("code")
+        msg = str(last_data.get("message") or "")
+        attempts.append(f"{country}/{shop_id or 'none'}: {code} {msg}")
+
+        # Shop ပိတ်နေခြင်း (130201) မဟုတ်ပါက ဤ shop ကို အတည်ယူပြီး ရပ်မည်
+        if code != 130201 and "closed" not in msg.lower():
+            WORKING_SHOP = (country, shop_id)
+            return {
+                "raw": last_data,
+                "country": country,
+                "shop_id": shop_id,
+                "attempts": attempts,
+            }
+
+    return {
+        "raw": last_data,
+        "country": last_pair[0],
+        "shop_id": last_pair[1],
+        "attempts": attempts,
+    }
 
 
 def collect_shop_items(shop_info: dict) -> list:
@@ -168,7 +239,8 @@ def collect_shop_items(shop_info: dict) -> list:
 def check_mlbb_account(user_id: str, server_id: str) -> dict:
     """MLBB Nickname နှင့် Weekly Diamond Pass အခြေအနေ စစ်ဆေးခြင်း"""
     try:
-        data = fetch_mobapay_raw(user_id, server_id)
+        res = fetch_mobapay_auto(user_id, server_id)
+        data = res["raw"]
     except requests.exceptions.Timeout:
         return {"ok": False, "error": "API Server ချိတ်ဆက်မှု ကြာနေပါတယ် (Timeout)။"}
     except requests.exceptions.RequestException as e:
@@ -176,8 +248,8 @@ def check_mlbb_account(user_id: str, server_id: str) -> dict:
     except ValueError:
         return {"ok": False, "error": "API မှ ပြန်လာသော data format မမှန်ပါ။"}
 
-    if not isinstance(data, dict):
-        return {"ok": False, "error": "API မှ မမှန်ကန်သော အချက်အလက် ပြန်လာပါသည်။"}
+    if not isinstance(data, dict) or not data:
+        return {"ok": False, "error": "API မှ အချက်အလက် ပြန်မလာပါ။"}
 
     payload = data.get("data") or {}
     user_info = payload.get("user_info") or {}
@@ -342,8 +414,10 @@ def handle_debug(message: types.Message):
         bot.reply_to(message, "ပုံစံ: <code>/debug 38893817 2064</code>")
         return
 
+    wait_msg = bot.reply_to(message, "🔍 API Region များ စစ်ဆေးနေပါတယ်...")
     try:
-        raw = fetch_mobapay_raw(user_id, server_id)
+        res = fetch_mobapay_auto(user_id, server_id)
+        raw = res["raw"]
         payload = raw.get("data") or {}
         shop_info = payload.get("shop_info") or {}
         items = collect_shop_items(shop_info)
@@ -352,15 +426,25 @@ def handle_debug(message: types.Message):
             if isinstance(it, dict) and "weekly" in str(it.get("title") or it.get("name") or "").lower()
         ]
         summary = {
+            "used": f"{res['country']}/{res['shop_id'] or 'none'}",
             "code": raw.get("code"),
             "message": raw.get("message"),
             "user_info": payload.get("user_info"),
             "wdp_items": wdp_items[:2],
+            "attempts": res["attempts"][:10],
         }
         pretty = json.dumps(summary, indent=2, ensure_ascii=False)[:3500]
-        bot.reply_to(message, f"<b>API Debug Result:</b>\n<pre>{html.escape(pretty)}</pre>")
+        bot.edit_message_text(
+            f"<b>API Debug Result:</b>\n<pre>{html.escape(pretty)}</pre>",
+            chat_id=message.chat.id,
+            message_id=wait_msg.message_id,
+        )
     except Exception as e:
-        bot.reply_to(message, f"Debug Error: <code>{html.escape(str(e))}</code>")
+        bot.edit_message_text(
+            f"Debug Error: <code>{html.escape(str(e))}</code>",
+            chat_id=message.chat.id,
+            message_id=wait_msg.message_id,
+        )
 
 
 @bot.message_handler(commands=["broadcast"])
