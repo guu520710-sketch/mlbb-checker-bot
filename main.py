@@ -18,11 +18,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 
 if not BOT_TOKEN:
-    print("❌ ERROR: BOT_TOKEN မထည့်ရသေးပါ။ Bot-Hosting ၏ Environment tab တွင် BOT_TOKEN ထည့်ပေးပါ။", flush=True)
+    print("❌ ERROR: BOT_TOKEN မထည့်ရသေးပါ။ Environment tab တွင် BOT_TOKEN ထည့်ပေးပါ။", flush=True)
     sys.exit(1)
 
 if not OWNER_ID_RAW.isdigit():
-    print("❌ ERROR: OWNER_ID မထည့်ရသေးပါ သို့မဟုတ် ဂဏန်းမဟုတ်ပါ။ Environment tab တွင် OWNER_ID ထည့်ပေးပါ။", flush=True)
+    print("❌ ERROR: OWNER_ID မထည့်ရသေးပါ သို့မဟုတ် ဂဏန်းမဟုတ်ပါ။", flush=True)
     sys.exit(1)
 
 OWNER_ID = int(OWNER_ID_RAW)
@@ -34,20 +34,73 @@ ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").s
 # Myanmar Standard Time (UTC +06:30)
 MMT_TZ = timezone(timedelta(hours=6, minutes=30))
 
-# Telegram Premium Emoji IDs
-# Bot မှာ Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး /emojiid ရိုက်ကာ ကိုယ်ကြိုက်တဲ့ ID ပြောင်းထည့်နိုင်သည်
+# Telegram Premium Emoji IDs (/emojiid ဖြင့် ကိုယ်ကြိုက်တဲ့ ID ပြောင်းထည့်နိုင်သည်)
 PREMIUM_EMOJIS = {
-    "game": ("5368324170671202286", "🎮"),
-    "id": ("5368324170671202286", "🆔"),
-    "user": ("5368324170671202286", "👤"),
-    "region": ("5368324170671202286", "🌍"),
-    "time": ("5368324170671202286", "🕒"),
-    "ok": ("5368324170671202286", "✅"),
-    "no": ("5368324170671202286", "❌"),
-    "search": ("5368324170671202286", "🔍"),
-    "lock": ("5368324170671202286", "🔐"),
-    "megaphone": ("5368324170671202286", "📢"),
+    "game": ("6231020866637930840", "🎮"),
+    "id": ("6114057740252878668", "🆔"),
+    "user": ("5373012449597335010", "👤"),
+    "region": ("6084845507304229827", "🌎"),
+    "time": ("6229025734069852395", "⏱"),
+    "ok": ("6325498842796004580", "✅"),
+    "no": ("6323142284435002525", "❎"),
+    "search": ("5348055635885861226", "🔍"),
+    "lock": ("6183476137016959315", "🔐"),
+    "megaphone": ("5348262829403188108", "📢"),
 }
+
+# နိုင်ငံအတိုကုဒ် -> နိုင်ငံနာမည်အရှည်
+COUNTRY_NAMES = {
+    "MM": "Myanmar", "MY": "Malaysia", "ID": "Indonesia", "PH": "Philippines",
+    "SG": "Singapore", "TH": "Thailand", "KH": "Cambodia", "LA": "Laos",
+    "VN": "Vietnam", "BN": "Brunei", "TL": "Timor-Leste", "IN": "India",
+    "BD": "Bangladesh", "NP": "Nepal", "PK": "Pakistan", "LK": "Sri Lanka",
+    "CN": "China", "HK": "Hong Kong", "TW": "Taiwan", "MO": "Macau",
+    "JP": "Japan", "KR": "South Korea", "MN": "Mongolia", "KZ": "Kazakhstan",
+    "UZ": "Uzbekistan", "KG": "Kyrgyzstan", "TJ": "Tajikistan", "TM": "Turkmenistan",
+    "RU": "Russia", "BY": "Belarus", "UA": "Ukraine", "TR": "Turkey",
+    "AZ": "Azerbaijan", "GE": "Georgia", "AM": "Armenia", "SA": "Saudi Arabia",
+    "AE": "United Arab Emirates", "QA": "Qatar", "KW": "Kuwait", "BH": "Bahrain",
+    "OM": "Oman", "IQ": "Iraq", "IR": "Iran", "JO": "Jordan",
+    "LB": "Lebanon", "EG": "Egypt", "MA": "Morocco", "DZ": "Algeria",
+    "TN": "Tunisia", "NG": "Nigeria", "ZA": "South Africa", "KE": "Kenya",
+    "BR": "Brazil", "US": "United States", "CA": "Canada", "MX": "Mexico",
+    "AR": "Argentina", "PE": "Peru", "CL": "Chile", "CO": "Colombia",
+    "EC": "Ecuador", "BO": "Bolivia", "VE": "Venezuela", "UY": "Uruguay",
+    "PY": "Paraguay", "CR": "Costa Rica", "PA": "Panama", "DO": "Dominican Republic",
+    "GT": "Guatemala", "HN": "Honduras", "SV": "El Salvador", "NI": "Nicaragua",
+    "GB": "United Kingdom", "DE": "Germany", "FR": "France", "IT": "Italy",
+    "ES": "Spain", "PT": "Portugal", "NL": "Netherlands", "BE": "Belgium",
+    "PL": "Poland", "SE": "Sweden", "NO": "Norway", "FI": "Finland",
+    "DK": "Denmark", "CH": "Switzerland", "AT": "Austria", "CZ": "Czechia",
+    "RO": "Romania", "HU": "Hungary", "GR": "Greece", "BG": "Bulgaria",
+    "RS": "Serbia", "HR": "Croatia", "SK": "Slovakia", "IE": "Ireland",
+    "AU": "Australia", "NZ": "New Zealand", "PG": "Papua New Guinea", "FJ": "Fiji",
+}
+
+NAME_TO_CODE = {name.lower(): code for code, name in COUNTRY_NAMES.items()}
+NAME_TO_CODE.update(
+    {
+        "burma": "MM",
+        "usa": "US",
+        "united states of america": "US",
+        "uk": "GB",
+        "england": "GB",
+        "britain": "GB",
+        "great britain": "GB",
+        "uae": "AE",
+        "korea": "KR",
+        "republic of korea": "KR",
+        "russian federation": "RU",
+        "turkiye": "TR",
+        "türkiye": "TR",
+        "lao": "LA",
+        "lao pdr": "LA",
+        "brunei darussalam": "BN",
+        "viet nam": "VN",
+        "czech republic": "CZ",
+        "east timor": "TL",
+    }
+)
 
 telebot.apihelper.CONNECT_TIMEOUT = 15
 telebot.apihelper.READ_TIMEOUT = 30
@@ -71,8 +124,47 @@ def pe(key: str) -> str:
 
 def now_mmt_str() -> str:
     """မြန်မာစံတော်ချိန် ရက်စွဲနှင့် အချိန် ထုတ်ပေးသည်"""
-    now = datetime.now(MMT_TZ)
-    return now.strftime("%d-%m-%Y | %I:%M:%S %p (MMT)")
+    return datetime.now(MMT_TZ).strftime("%d-%m-%Y | %I:%M:%S %p (MMT)")
+
+
+def code_to_flag(code: str) -> str:
+    """ISO 2-letter နိုင်ငံကုဒ်မှ Flag Emoji (ဥပမာ MM -> 🇲🇲) ထုတ်ပေးသည်"""
+    c = code.strip().upper()
+    if len(c) == 2 and c.isascii() and c.isalpha():
+        return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in c)
+    return "🌍"
+
+
+def format_region(raw_region: str) -> str:
+    """Region ကို '🇲🇲 Myanmar (MM)' ပုံစံ (အလံ + အရှည် + အတို) ပြောင်းပေးသည်"""
+    raw = str(raw_region or "").strip()
+    if not raw or raw == "-":
+        return "🌍 Unknown (-)"
+
+    upper = raw.upper()
+    lower = raw.lower()
+
+    # ၁။ နိုင်ငံအတိုကုဒ် တိုက်ရိုက်ဖြစ်လျှင် (ဥပမာ MM, MY, ID)
+    if upper in COUNTRY_NAMES:
+        return f"{code_to_flag(upper)} {COUNTRY_NAMES[upper]} ({upper})"
+
+    # ၂။ နိုင်ငံနာမည်အရှည် တိုက်ရိုက်ဖြစ်လျှင် (ဥပမာ Myanmar, Malaysia)
+    if lower in NAME_TO_CODE:
+        code = NAME_TO_CODE[lower]
+        return f"{code_to_flag(code)} {COUNTRY_NAMES[code]} ({code})"
+
+    # ၃။ 'Myanmar (MM)' သို့မဟုတ် 'MM - Myanmar' ပုံစံ ပါလာလျှင် ကုဒ်ဆွဲထုတ်မည်
+    code_match = re.search(r"\b([A-Z]{2})\b", upper)
+    if code_match:
+        code = code_match.group(1)
+        if code in COUNTRY_NAMES:
+            return f"{code_to_flag(code)} {COUNTRY_NAMES[code]} ({code})"
+
+    # ၄။ စာရင်းထဲမပါသော ISO 2-letter code ဖြစ်လျှင် အလံနှင့်ကုဒ်ပြမည်
+    if len(upper) == 2 and upper.isascii() and upper.isalpha():
+        return f"{code_to_flag(upper)} {upper} ({upper})"
+
+    return f"🌍 {raw}"
 
 
 def is_owner(user_id: int) -> bool:
@@ -96,23 +188,22 @@ def extract_id_server(text: str):
     return None, None
 
 
-def build_copy_markup(plain_receipt: str):
-    """ပြေစာကို တစ်ချက်နှိပ်ပြီး Copy ကူးနိုင်သော Inline Button တည်ဆောက်ပေးသည်"""
-    # Telegram CopyTextButton သည် စာလုံးရေ 256 လုံးအထိသာ လက်ခံသည်
-    safe_copy_text = plain_receipt.strip()[:256]
-    if not safe_copy_text:
-        return None
-
+def build_copy_markup(user_id: str, server_id: str):
+    """User ID နှင့် ID (Server) ကို တစ်ချက်နှိပ်ပြီး Copy ကူးနိုင်သော Button များ"""
     if not hasattr(types, "CopyTextButton"):
         print("⚠️ pyTelegramBotAPI version အဟောင်းဖြစ်နေပါသည်။ Copy button ရရန် upgrade လုပ်ပါ။", flush=True)
         return None
 
     markup = types.InlineKeyboardMarkup()
-    markup.add(
+    markup.row(
         types.InlineKeyboardButton(
-            text="📋 ပြေစာ Copy ကူးရန်",
-            copy_text=types.CopyTextButton(text=safe_copy_text),
-        )
+            text="📋 Copy User ID",
+            copy_text=types.CopyTextButton(text=str(user_id)),
+        ),
+        types.InlineKeyboardButton(
+            text="📋 Copy ID (Server)",
+            copy_text=types.CopyTextButton(text=f"{user_id} ({server_id})"),
+        ),
     )
     return markup
 
@@ -185,7 +276,6 @@ def check_via_alu(user_id: str, server_id: str, caller_is_owner: bool = False) -
     if not isinstance(data, dict):
         return {"ok": False, "error": "API မှ မမှန်ကန်သော အချက်အလက် ပြန်လာပါသည်။"}
 
-    # HTTP Error Status များ စစ်ဆေးခြင်း
     if resp.status_code == 401:
         err = "ALU_API_KEY မမှန်ပါ။ aluu.in Profile မှ Key ကို ပြန်စစ်ပါ။" if caller_is_owner else "API ချိတ်ဆက်မှု အမှားဖြစ်နေပါသည်။"
         return {"ok": False, "error": err, "raw": data}
@@ -642,33 +732,23 @@ def process_check(message: types.Message):
 
     checked_time = now_mmt_str()
     safe_nick = html.escape(result["nickname"])
-    safe_region = html.escape(result["region"])
+    safe_region = html.escape(format_region(result["region"]))
 
-    # Telegram Chat တွင် ပြမည့် ပြေစာ (HTML + Premium Emoji)
     receipt_html = (
         f"{pe('game')} <b>MLBB Account Receipt</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{pe('id')} <b>User ID:</b> <code>{result['user_id']} ({result['server_id']})</code>\n"
         f"{pe('user')} <b>Nickname:</b> <code>{safe_nick}</code>\n"
-        f"{pe('region')} <b>Region:</b> <code>{safe_region}</code>\n"
+        f"{pe('region')} <b>Region:</b> {safe_region}\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"{pe('time')} <b>Date &amp; Time:</b> <code>{checked_time}</code>"
-    )
-
-    # Copy ခလုတ်နှိပ်လျှင် Clipboard ထဲ ကူးပေးမည့် ပြေစာစာသား
-    plain_receipt = (
-        "MLBB Account Receipt\n"
-        f"User ID: {result['user_id']} ({result['server_id']})\n"
-        f"Nickname: {result['nickname']}\n"
-        f"Region: {result['region']}\n"
-        f"Date & Time: {checked_time}"
     )
 
     bot.edit_message_text(
         receipt_html,
         chat_id=message.chat.id,
         message_id=wait_msg.message_id,
-        reply_markup=build_copy_markup(plain_receipt),
+        reply_markup=build_copy_markup(result["user_id"], result["server_id"]),
     )
 
 
