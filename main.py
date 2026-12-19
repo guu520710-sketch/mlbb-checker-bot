@@ -1,4 +1,5 @@
 import html
+import json
 import os
 import re
 import sys
@@ -28,9 +29,9 @@ OWNER_ID = int(OWNER_ID_RAW)
 # MLBB Checker API (Default: MobaPay Internal API)
 API_URL = os.getenv("CHECKER_API_URL", "https://api.mobapay.com/api/app_shop").strip()
 API_KEY = os.getenv("CHECKER_API_KEY", "").strip()
+API_COUNTRY = os.getenv("CHECKER_COUNTRY", "MY").strip()  # MY, TH, PH, ID, SG စသည်
 
 # Telegram Premium Emoji IDs
-# Bot မှာ Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး /emojiid ရိုက်ကာ ကိုယ်ကြိုက်တဲ့ ID ပြောင်းထည့်နိုင်သည်
 PREMIUM_EMOJIS = {
     "game": ("5368324170671202286", "🎮"),
     "id": ("5368324170671202286", "🆔"),
@@ -119,27 +120,55 @@ def send_access_gate(message: types.Message) -> None:
     )
 
 
-def check_mlbb_account(user_id: str, server_id: str) -> dict:
-    """MLBB Nickname နှင့် Weekly Diamond Pass အခြေအနေ စစ်ဆေးခြင်း"""
+def fetch_mobapay_raw(user_id: str, server_id: str) -> dict:
+    """MobaPay API သို့ တိုက်ရိုက် request ပို့ပြီး raw response ပြန်ပေးသည်"""
     params = {
         "app_id": "100000",
-        "game_user_key": user_id,
-        "game_server_key": server_id,
-        "country": "MM",
+        "game_user_key": "user_id",
+        "game_server_key": "server_id",
+        "user_id": user_id,
+        "server_id": server_id,
+        "country": API_COUNTRY,
         "language": "en",
         "shop_id": "1001",
     }
     headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36",
-        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.mobapay.com",
+        "Referer": "https://www.mobapay.com/",
     }
     if API_KEY:
         headers["x-api-key"] = API_KEY
 
+    resp = requests.get(API_URL, params=params, headers=headers, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def collect_shop_items(shop_info: dict) -> list:
+    """good_list နှင့် shelf_location အောက်ရှိ item အားလုံးကို စုစည်းပေးသည်"""
+    items = []
+    if not isinstance(shop_info, dict):
+        return items
+
+    good_list = shop_info.get("good_list")
+    if isinstance(good_list, list):
+        items.extend(good_list)
+
+    shelf_list = shop_info.get("shelf_location")
+    if isinstance(shelf_list, list):
+        for shelf in shelf_list:
+            if isinstance(shelf, dict) and isinstance(shelf.get("goods"), list):
+                items.extend(shelf["goods"])
+
+    return items
+
+
+def check_mlbb_account(user_id: str, server_id: str) -> dict:
+    """MLBB Nickname နှင့် Weekly Diamond Pass အခြေအနေ စစ်ဆေးခြင်း"""
     try:
-        resp = requests.get(API_URL, params=params, headers=headers, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
+        data = fetch_mobapay_raw(user_id, server_id)
     except requests.exceptions.Timeout:
         return {"ok": False, "error": "API Server ချိတ်ဆက်မှု ကြာနေပါတယ် (Timeout)။"}
     except requests.exceptions.RequestException as e:
@@ -152,28 +181,40 @@ def check_mlbb_account(user_id: str, server_id: str) -> dict:
 
     payload = data.get("data") or {}
     user_info = payload.get("user_info") or {}
-    nickname = user_info.get("user_name") or user_info.get("nickname")
+    nickname = (
+        user_info.get("user_name")
+        or user_info.get("nickname")
+        or user_info.get("name")
+    )
 
     if not nickname:
+        err_msg = user_info.get("message") or data.get("message") or ""
+        detail = f"\n({err_msg})" if err_msg and err_msg.lower() != "ok" else ""
         return {
             "ok": False,
-            "error": "အကောင့်ရှာမတွေ့ပါ။ User ID နဲ့ Server ID ကို ပြန်စစ်ပေးပါ။",
+            "error": f"အကောင့်ရှာမတွေ့ပါ။ User ID နဲ့ Server ID ကို ပြန်စစ်ပေးပါ။{detail}",
         }
 
     wdp_status = "အချက်အလက် မတွေ့ပါ"
     shop_info = payload.get("shop_info") or {}
-    good_list = shop_info.get("good_list") or []
+    all_items = collect_shop_items(shop_info)
 
-    for item in good_list:
+    for item in all_items:
         if not isinstance(item, dict):
             continue
-        title = str(item.get("title", "")).lower()
+        title = str(item.get("title") or item.get("name") or "").lower()
         if "weekly diamond pass" in title or "weekly pass" in title:
+            goods_limit = item.get("goods_limit") or {}
+            reached = (
+                goods_limit.get("reached_limit")
+                if isinstance(goods_limit, dict)
+                else None
+            )
             is_limit = item.get("is_limit") or item.get("limit_reached")
             max_buy = item.get("max_buy_num")
             bought = item.get("bought_num")
 
-            if is_limit or (
+            if reached is True or is_limit or (
                 max_buy is not None and bought is not None and bought >= max_buy
             ):
                 wdp_status = f"{pe('no')} Limit ပြည့်နေပါပြီ (ထပ်ဝယ်လို့မရသေးပါ)"
@@ -290,6 +331,38 @@ def handle_owner_decision(call: types.CallbackQuery):
 # ==========================================
 # OWNER COMMANDS
 # ==========================================
+@bot.message_handler(commands=["debug"])
+def handle_debug(message: types.Message):
+    """Owner အတွက် API မှ ပြန်လာသော JSON အစစ်ကို စစ်ကြည့်ရန်"""
+    if not is_owner(message.from_user.id):
+        return
+
+    user_id, server_id = extract_id_server(message.text or "")
+    if not user_id or not server_id:
+        bot.reply_to(message, "ပုံစံ: <code>/debug 38893817 2064</code>")
+        return
+
+    try:
+        raw = fetch_mobapay_raw(user_id, server_id)
+        payload = raw.get("data") or {}
+        shop_info = payload.get("shop_info") or {}
+        items = collect_shop_items(shop_info)
+        wdp_items = [
+            it for it in items
+            if isinstance(it, dict) and "weekly" in str(it.get("title") or it.get("name") or "").lower()
+        ]
+        summary = {
+            "code": raw.get("code"),
+            "message": raw.get("message"),
+            "user_info": payload.get("user_info"),
+            "wdp_items": wdp_items[:2],
+        }
+        pretty = json.dumps(summary, indent=2, ensure_ascii=False)[:3500]
+        bot.reply_to(message, f"<b>API Debug Result:</b>\n<pre>{html.escape(pretty)}</pre>")
+    except Exception as e:
+        bot.reply_to(message, f"Debug Error: <code>{html.escape(str(e))}</code>")
+
+
 @bot.message_handler(commands=["broadcast"])
 def handle_broadcast(message: types.Message):
     if not is_owner(message.from_user.id):
@@ -483,7 +556,8 @@ def handle_start(message: types.Message):
             "• <code>/stats</code> — User အရေအတွက် ကြည့်ရန်\n"
             "• <code>/pending</code> — ခွင့်ပြုချက်စောင့်နေသူများ ကြည့်ရန်\n"
             "• <code>/approve ID</code> / <code>/revoke ID</code>\n"
-            "• <code>/emojiid</code> — Premium Emoji ID ရှာရန်"
+            "• <code>/emojiid</code> — Premium Emoji ID ရှာရန်\n"
+            "• <code>/debug ID SERVER</code> — API Response စစ်ရန်"
         )
 
     bot.reply_to(message, text)
