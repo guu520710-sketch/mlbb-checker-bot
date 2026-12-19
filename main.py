@@ -2,7 +2,9 @@ import html
 import json
 import os
 import re
+import sqlite3
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 import requests
@@ -31,10 +33,17 @@ OWNER_ID = int(OWNER_ID_RAW)
 ALU_API_KEY = os.getenv("ALU_API_KEY", "").strip()
 ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").strip()
 
+# SQLite Database Path (database.py နှင့် တစ်ဖိုင်တည်း သုံးမည်)
+DB_PATH = getattr(
+    db,
+    "DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_data.db"),
+)
+
 # Myanmar Standard Time (UTC +06:30)
 MMT_TZ = timezone(timedelta(hours=6, minutes=30))
 
-# Telegram Premium Emoji IDs (/emojiid ဖြင့် ကိုယ်ကြိုက်တဲ့ ID ပြောင်းထည့်နိုင်သည်)
+# Telegram Premium Emoji IDs
 PREMIUM_EMOJIS = {
     "game": ("6231020866637930840", "🎮"),
     "id": ("6114057740252878668", "🆔"),
@@ -112,6 +121,252 @@ COOLDOWN_SECONDS = 3
 
 
 # ==========================================
+# SCHEDULED MESSAGE DB & WORKER (MMT)
+# ==========================================
+def init_schedule_db() -> None:
+    """မနက်ခင်း/ညဘက် Auto Message များ သိမ်းမည့် table တည်ဆောက်ခြင်း"""
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_messages (
+                slot TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                send_time TEXT NOT NULL DEFAULT '',
+                text_body TEXT,
+                entities_json TEXT,
+                from_chat_id INTEGER,
+                reply_message_id INTEGER,
+                last_sent_date TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.commit()
+
+
+def save_schedule(
+    slot: str,
+    send_time: str,
+    text_body=None,
+    entities_json=None,
+    from_chat_id=None,
+    reply_message_id=None,
+) -> None:
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute(
+            """
+            INSERT INTO scheduled_messages (
+                slot, enabled, send_time, text_body, entities_json,
+                from_chat_id, reply_message_id, last_sent_date
+            )
+            VALUES (?, 1, ?, ?, ?, ?, ?, '')
+            ON CONFLICT(slot) DO UPDATE SET
+                enabled = 1,
+                send_time = excluded.send_time,
+                text_body = excluded.text_body,
+                entities_json = excluded.entities_json,
+                from_chat_id = excluded.from_chat_id,
+                reply_message_id = excluded.reply_message_id,
+                last_sent_date = ''
+            """,
+            (slot, send_time, text_body, entities_json, from_chat_id, reply_message_id),
+        )
+        conn.commit()
+
+
+def disable_schedule(slot: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute(
+            """
+            INSERT INTO scheduled_messages (slot, enabled, send_time, last_sent_date)
+            VALUES (?, 0, '', '')
+            ON CONFLICT(slot) DO UPDATE SET enabled = 0
+            """,
+            (slot,),
+        )
+        conn.commit()
+
+
+def get_schedule(slot: str):
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM scheduled_messages WHERE slot = ?", (slot,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_due_schedules(cur_hhmm: str, today_str: str):
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT * FROM scheduled_messages
+            WHERE enabled = 1 AND send_time = ? AND last_sent_date != ?
+            """,
+            (cur_hhmm, today_str),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def mark_schedule_sent(slot: str, today_str: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute(
+            "UPDATE scheduled_messages SET last_sent_date = ? WHERE slot = ?",
+            (today_str, slot),
+        )
+        conn.commit()
+
+
+def parse_schedule_time(text_after_cmd: str):
+    """
+    '07:30 မင်္ဂလာပါ' သို့မဟုတ် '7:30 AM မင်္ဂလာပါ' မှ
+    24-hour 'HH:MM' နှင့် ကျန်စာသား/offset ကို ခွဲထုတ်ပေးသည်။
+    """
+    m = re.match(r"^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?(?:\s+|$)", text_after_cmd, re.IGNORECASE)
+    if not m:
+        return None, "", 0
+
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    ampm = m.group(3).upper() if m.group(3) else None
+
+    if minute < 0 or minute > 59:
+        return None, "", 0
+
+    if ampm:
+        if hour < 1 or hour > 12:
+            return None, "", 0
+        if ampm == "AM":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    else:
+        if hour < 0 or hour > 23:
+            return None, "", 0
+
+    hhmm = f"{hour:02d}:{minute:02d}"
+    consumed_len = len(m.group(0))
+    remaining_text = text_after_cmd[consumed_len:]
+    return hhmm, remaining_text, consumed_len
+
+
+def format_12h(hhmm: str) -> str:
+    """'22:30' -> '10:30 PM (22:30)' ပုံစံ ပြောင်းပြသည်"""
+    try:
+        dt = datetime.strptime(hhmm, "%H:%M")
+        return f"{dt.strftime('%I:%M %p')} ({hhmm})"
+    except ValueError:
+        return hhmm
+
+
+def serialize_entities(entities, offset_shift: int):
+    if not entities:
+        return None
+    out = []
+    for ent in entities:
+        if ent.offset >= offset_shift:
+            out.append(
+                {
+                    "type": ent.type,
+                    "offset": ent.offset - offset_shift,
+                    "length": ent.length,
+                    "url": ent.url,
+                    "language": ent.language,
+                    "custom_emoji_id": ent.custom_emoji_id,
+                }
+            )
+    return json.dumps(out) if out else None
+
+
+def deserialize_entities(entities_json: str):
+    if not entities_json:
+        return None
+    try:
+        raw_list = json.loads(entities_json)
+        return [
+            types.MessageEntity(
+                type=e["type"],
+                offset=e["offset"],
+                length=e["length"],
+                url=e.get("url"),
+                language=e.get("language"),
+                custom_emoji_id=e.get("custom_emoji_id"),
+            )
+            for e in raw_list
+        ]
+    except Exception:
+        return None
+
+
+def send_scheduled_broadcast(sched: dict) -> None:
+    """သတ်မှတ်ချိန်ရောက်သော မနက်/ည Message ကို User အားလုံးဆီ Auto ပို့ပေးသည်"""
+    user_ids = db.get_all_user_ids()
+    if not user_ids:
+        return
+
+    slot_label = "🌅 မနက်ခင်း Message (/mnmsg)" if sched["slot"] == "morning" else "🌙 ညဘက် Message (/gnmsg)"
+    entities = deserialize_entities(sched.get("entities_json"))
+    from_chat_id = sched.get("from_chat_id")
+    reply_msg_id = sched.get("reply_message_id")
+    text_body = sched.get("text_body")
+
+    success = 0
+    failed = 0
+
+    for uid in user_ids:
+        try:
+            if from_chat_id and reply_msg_id:
+                bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=from_chat_id,
+                    message_id=reply_msg_id,
+                )
+            elif text_body:
+                bot.send_message(
+                    chat_id=uid,
+                    text=text_body,
+                    entities=entities,
+                    parse_mode=None,
+                )
+            success += 1
+        except Exception:
+            failed += 1
+        time.sleep(0.05)
+
+    try:
+        bot.send_message(
+            OWNER_ID,
+            f"{pe('megaphone')} <b>Auto Broadcast ပြီးဆုံးပါပြီ</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>Type:</b> {slot_label}\n"
+            f"{pe('time')} <b>Time:</b> <code>{now_mmt_str()}</code>\n"
+            f"👥 <b>စုစုပေါင်း:</b> {len(user_ids)}\n"
+            f"{pe('ok')} <b>အောင်မြင်:</b> {success}\n"
+            f"{pe('no')} <b>မအောင်မြင်/Blocked:</b> {failed}",
+        )
+    except Exception as e:
+        print(f"Failed to send auto-broadcast report: {e}", flush=True)
+
+
+def schedule_worker() -> None:
+    """နောက်ကွယ်မှ စက္ကန့် ၁၅ တစ်ခါ မြန်မာစံတော်ချိန် စစ်ပြီး Auto Message ပို့ပေးမည့် Thread"""
+    print("⏰ Daily Morning/Night Scheduler started (MMT UTC+6:30)...", flush=True)
+    while True:
+        try:
+            now = datetime.now(MMT_TZ)
+            today_str = now.strftime("%Y-%m-%d")
+            cur_hhmm = now.strftime("%H:%M")
+
+            due_list = get_due_schedules(cur_hhmm, today_str)
+            for sched in due_list:
+                mark_schedule_sent(sched["slot"], today_str)
+                send_scheduled_broadcast(sched)
+        except Exception as e:
+            print(f"Scheduler error: {e}", flush=True)
+        time.sleep(15)
+
+
+# ==========================================
 # HELPER FUNCTIONS
 # ==========================================
 def pe(key: str) -> str:
@@ -132,39 +387,35 @@ def code_to_flag(code: str) -> str:
     c = code.strip().upper()
     if len(c) == 2 and c.isascii() and c.isalpha():
         return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in c)
-    return "🌍"
+    return "🌎"
 
 
 def format_region(raw_region: str) -> str:
     """Region ကို '🇲🇲 Myanmar (MM)' ပုံစံ (အလံ + အရှည် + အတို) ပြောင်းပေးသည်"""
     raw = str(raw_region or "").strip()
     if not raw or raw == "-":
-        return "🌍 Unknown (-)"
+        return "🌎 Unknown (-)"
 
     upper = raw.upper()
     lower = raw.lower()
 
-    # ၁။ နိုင်ငံအတိုကုဒ် တိုက်ရိုက်ဖြစ်လျှင် (ဥပမာ MM, MY, ID)
     if upper in COUNTRY_NAMES:
         return f"{code_to_flag(upper)} {COUNTRY_NAMES[upper]} ({upper})"
 
-    # ၂။ နိုင်ငံနာမည်အရှည် တိုက်ရိုက်ဖြစ်လျှင် (ဥပမာ Myanmar, Malaysia)
     if lower in NAME_TO_CODE:
         code = NAME_TO_CODE[lower]
         return f"{code_to_flag(code)} {COUNTRY_NAMES[code]} ({code})"
 
-    # ၃။ 'Myanmar (MM)' သို့မဟုတ် 'MM - Myanmar' ပုံစံ ပါလာလျှင် ကုဒ်ဆွဲထုတ်မည်
     code_match = re.search(r"\b([A-Z]{2})\b", upper)
     if code_match:
         code = code_match.group(1)
         if code in COUNTRY_NAMES:
             return f"{code_to_flag(code)} {COUNTRY_NAMES[code]} ({code})"
 
-    # ၄။ စာရင်းထဲမပါသော ISO 2-letter code ဖြစ်လျှင် အလံနှင့်ကုဒ်ပြမည်
     if len(upper) == 2 and upper.isascii() and upper.isalpha():
         return f"{code_to_flag(upper)} {upper} ({upper})"
 
-    return f"🌍 {raw}"
+    return f"🌎 {raw}"
 
 
 def is_owner(user_id: int) -> bool:
@@ -189,21 +440,17 @@ def extract_id_server(text: str):
 
 
 def build_copy_markup(user_id: str, server_id: str):
-    """User ID နှင့် ID (Server) ကို တစ်ချက်နှိပ်ပြီး Copy ကူးနိုင်သော Button များ"""
+    """User ID နှင့် Server ID နှစ်ခုလုံးကို တစ်ခါတည်း Copy ကူးနိုင်သော Button တစ်ခု"""
     if not hasattr(types, "CopyTextButton"):
         print("⚠️ pyTelegramBotAPI version အဟောင်းဖြစ်နေပါသည်။ Copy button ရရန် upgrade လုပ်ပါ။", flush=True)
         return None
 
     markup = types.InlineKeyboardMarkup()
-    markup.row(
-        types.InlineKeyboardButton(
-            text="📋 Copy User ID",
-            copy_text=types.CopyTextButton(text=str(user_id)),
-        ),
+    markup.add(
         types.InlineKeyboardButton(
             text="📋 Copy ID (Server)",
             copy_text=types.CopyTextButton(text=f"{user_id} ({server_id})"),
-        ),
+        )
     )
     return markup
 
@@ -379,10 +626,10 @@ def handle_request_access(call: types.CallbackQuery):
             OWNER_ID,
             f"{pe('lock')} <b>Bot အသုံးပြုခွင့် တောင်းဆိုမှုအသစ်</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>Name:</b> {html.escape(full_name)}\n"
+            f"{pe('user')} <b>Name:</b> {html.escape(full_name)}\n"
             f"🔗 <b>Username:</b> {html.escape(username)}\n"
-            f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
-            f"🕒 <b>Time:</b> <code>{now_mmt_str()}</code>",
+            f"{pe('id')} <b>User ID:</b> <code>{uid}</code>\n"
+            f"{pe('time')} <b>Time:</b> <code>{now_mmt_str()}</code>",
             reply_markup=owner_markup,
         )
     except Exception as e:
@@ -435,8 +682,134 @@ def handle_owner_decision(call: types.CallbackQuery):
 
 
 # ==========================================
-# OWNER COMMANDS
+# OWNER COMMANDS (/mnmsg, /gnmsg, /broadcast, ...)
 # ==========================================
+def handle_daily_schedule_cmd(message: types.Message, slot: str, cmd_name: str, title: str, sample_time: str):
+    """မနက်ခင်း (/mnmsg) နှင့် ညဘက် (/gnmsg) Auto Message သတ်မှတ်ခြင်း (Owner Only)"""
+    if not is_owner(message.from_user.id):
+        bot.reply_to(message, f"{pe('no')} ဒီ command ကို Owner ပဲ သုံးလို့ရပါတယ်။")
+        return
+
+    full_text = message.text or ""
+    cmd_match = re.match(rf"^/{cmd_name}(?:@\w+)?(?:\s+|$)", full_text, re.IGNORECASE)
+    prefix_len = len(cmd_match.group(0)) if cmd_match else len(cmd_name) + 1
+    args = full_text[prefix_len:]
+    args_stripped = args.strip()
+    reply_msg = message.reply_to_message
+
+    # Argument မပါလျှင် လက်ရှိ setting နှင့် သုံးနည်း ပြပေးမည်
+    if not args_stripped:
+        cur = get_schedule(slot)
+        if cur and cur["enabled"]:
+            preview = (
+                "<i>(Reply လုပ်ထားသော Message / Media)</i>"
+                if cur.get("reply_message_id")
+                else f"<code>{html.escape((cur.get('text_body') or '')[:120])}</code>"
+            )
+            status_block = (
+                f"{pe('ok')} <b>Status:</b> ဖွင့်ထားသည်\n"
+                f"{pe('time')} <b>Time (MMT):</b> <code>{format_12h(cur['send_time'])}</code>\n"
+                f"📝 <b>Message:</b> {preview}\n"
+            )
+        else:
+            status_block = f"{pe('no')} <b>Status:</b> ပိတ်ထားသည်\n"
+
+        bot.reply_to(
+            message,
+            f"{pe('megaphone')} <b>{title} Setting</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{status_block}"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<b>သတ်မှတ်နည်း (မြန်မာစံတော်ချိန် MMT):</b>\n"
+            f"၁။ စာသား/Premium Emoji တိုက်ရိုက်သတ်မှတ်ရန်:\n"
+            f"<code>/{cmd_name} {sample_time} မင်္ဂလာပါ</code>\n"
+            f"<i>(12-hour ပုံစံ <code>/{cmd_name} 7:30 AM စာသား</code> / <code>10:00 PM စာသား</code> လည်း ရပါတယ်)</i>\n\n"
+            f"၂။ ပုံ/ဗီဒီယို/Premium Emoji ပါတဲ့ message ကို <b>Reply</b> ထောက်ပြီး:\n"
+            f"<code>/{cmd_name} {sample_time}</code>\n\n"
+            f"၃။ Auto ပို့ခြင်း ပိတ်ရန်:\n"
+            f"<code>/{cmd_name} off</code>",
+        )
+        return
+
+    # ပိတ်ရန် (/mnmsg off သို့မဟုတ် /gnmsg off)
+    if args_stripped.lower() in ("off", "stop", "disable", "cancel"):
+        disable_schedule(slot)
+        bot.reply_to(message, f"{pe('ok')} <b>{title}</b> Auto ပို့ခြင်းကို ပိတ်လိုက်ပါပြီ။")
+        return
+
+    # အချိန်နှင့် စာသား ခွဲထုတ်ခြင်း
+    hhmm, body_text, time_consumed = parse_schedule_time(args)
+    if not hhmm:
+        bot.reply_to(
+            message,
+            f"{pe('no')} အချိန်ပုံစံ မမှန်ပါ။\n"
+            f"ဥပမာ - <code>/{cmd_name} {sample_time} မင်္ဂလာပါ</code> သို့မဟုတ် <code>/{cmd_name} 7:30 AM မင်္ဂလာပါ</code>",
+        )
+        return
+
+    if reply_msg:
+        save_schedule(
+            slot=slot,
+            send_time=hhmm,
+            from_chat_id=message.chat.id,
+            reply_message_id=reply_msg.message_id,
+        )
+        bot.reply_to(
+            message,
+            f"{pe('ok')} <b>{title} ကို သတ်မှတ်ပြီးပါပြီ!</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{pe('time')} <b>နေ့စဉ်ပို့မည့်အချိန်:</b> <code>{format_12h(hhmm)} MMT</code>\n"
+            "📌 <b>Message:</b> Reply ထောက်ထားသော Message / Media ကို Auto ပို့ပေးပါမယ်။",
+        )
+        return
+
+    if not body_text.strip():
+        bot.reply_to(
+            message,
+            f"{pe('no')} ပို့မယ့်စာသား ထည့်ပေးပါ (သို့မဟုတ် ပို့ချင်တဲ့ Message ကို Reply ထောက်ပြီး <code>/{cmd_name} {hhmm}</code> ရိုက်ပါ)။",
+        )
+        return
+
+    total_shift = prefix_len + time_consumed
+    ent_json = serialize_entities(message.entities, total_shift)
+    save_schedule(
+        slot=slot,
+        send_time=hhmm,
+        text_body=body_text,
+        entities_json=ent_json,
+    )
+
+    bot.reply_to(
+        message,
+        f"{pe('ok')} <b>{title} ကို သတ်မှတ်ပြီးပါပြီ!</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{pe('time')} <b>နေ့စဉ်ပို့မည့်အချိန်:</b> <code>{format_12h(hhmm)} MMT</code>\n"
+        f"📝 <b>Message:</b> <code>{html.escape(body_text[:200])}</code>",
+    )
+
+
+@bot.message_handler(commands=["mnmsg"])
+def handle_mnmsg(message: types.Message):
+    handle_daily_schedule_cmd(
+        message,
+        slot="morning",
+        cmd_name="mnmsg",
+        title="🌅 မနက်ခင်း Auto Message",
+        sample_time="08:00",
+    )
+
+
+@bot.message_handler(commands=["gnmsg"])
+def handle_gnmsg(message: types.Message):
+    handle_daily_schedule_cmd(
+        message,
+        slot="night",
+        cmd_name="gnmsg",
+        title="🌙 ညဘက် Auto Message",
+        sample_time="22:00",
+    )
+
+
 @bot.message_handler(commands=["myip"])
 def handle_myip(message: types.Message):
     """ALU API IP Whitelist ထည့်ရန် Bot Server ၏ Public IP ကို ကြည့်ပေးသည်"""
@@ -446,7 +819,7 @@ def handle_myip(message: types.Message):
         ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
         bot.reply_to(
             message,
-            f"🌐 <b>Server Public IP:</b> <code>{html.escape(ip)}</code>\n\n"
+            f"{pe('region')} <b>Server Public IP:</b> <code>{html.escape(ip)}</code>\n\n"
             "<code>aluu.in</code> Profile ထဲက <b>IP Whitelist</b> မှာ ဒီ IP ကို ထည့်ထားပေးပါ။",
         )
     except Exception as e:
@@ -464,7 +837,7 @@ def handle_debug(message: types.Message):
         bot.reply_to(message, "ပုံစံ: <code>/debug 38893817 2064</code>")
         return
 
-    wait_msg = bot.reply_to(message, "🔍 ALU API ကို စစ်ဆေးနေပါတယ်...")
+    wait_msg = bot.reply_to(message, f"{pe('search')} ALU API ကို စစ်ဆေးနေပါတယ်...")
     res = check_via_alu(user_id, server_id, caller_is_owner=True)
     summary = {
         "alu_api_key_set": bool(ALU_API_KEY),
@@ -568,7 +941,12 @@ def handle_stats(message: types.Message):
     if not is_owner(message.from_user.id):
         return
     s = db.get_stats()
-    alu_state = "✅ ချိတ်ထားပြီး" if ALU_API_KEY else "❌ ALU_API_KEY မထည့်ရသေး"
+    alu_state = f"{pe('ok')} ချိတ်ထားပြီး" if ALU_API_KEY else f"{pe('no')} ALU_API_KEY မထည့်ရသေး"
+    mn = get_schedule("morning")
+    gn = get_schedule("night")
+    mn_state = format_12h(mn["send_time"]) if (mn and mn["enabled"]) else "OFF"
+    gn_state = format_12h(gn["send_time"]) if (gn and gn["enabled"]) else "OFF"
+
     bot.reply_to(
         message,
         f"{pe('game')} <b>Bot User စာရင်း</b>\n"
@@ -577,7 +955,10 @@ def handle_stats(message: types.Message):
         f"{pe('ok')} ခွင့်ပြုပြီး (Approved): <b>{s['approved']}</b>\n"
         f"⏳ စောင့်ဆိုင်းဆဲ (Pending): <b>{s['pending']}</b>\n"
         f"{pe('no')} ငြင်းပယ်ပြီး (Rejected): <b>{s['rejected']}</b>\n"
-        f"🔑 <b>ALU API:</b> {alu_state}",
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🔑 <b>ALU API:</b> {alu_state}\n"
+        f"🌅 <b>Morning Msg:</b> <code>{mn_state}</code>\n"
+        f"🌙 <b>Night Msg:</b> <code>{gn_state}</code>",
     )
 
 
@@ -672,7 +1053,9 @@ def handle_start(message: types.Message):
         text += (
             "\n\n<b>👑 Owner Commands:</b>\n"
             "• <code>/broadcast</code> — User အားလုံးဆီ စာ/မီဒီယာ ပို့ရန်\n"
-            "• <code>/stats</code> — User စာရင်းနှင့် API Status ကြည့်ရန်\n"
+            "• <code>/mnmsg</code> — မနက်ခင်း Auto Message သတ်မှတ်ရန်\n"
+            "• <code>/gnmsg</code> — ညဘက် Auto Message သတ်မှတ်ရန်\n"
+            "• <code>/stats</code> — User စာရင်းနှင့် Status ကြည့်ရန်\n"
             "• <code>/pending</code> — ခွင့်ပြုချက်စောင့်နေသူများ ကြည့်ရန်\n"
             "• <code>/approve ID</code> / <code>/revoke ID</code>\n"
             "• <code>/emojiid</code> — Premium Emoji ID ရှာရန်\n"
@@ -757,5 +1140,7 @@ def process_check(message: types.Message):
 # ==========================================
 if __name__ == "__main__":
     db.init_db()
-    print("✅ MLBB Checker Bot (ALU API Only) is running...", flush=True)
+    init_schedule_db()
+    threading.Thread(target=schedule_worker, daemon=True).start()
+    print("✅ MLBB Checker Bot (ALU API + Auto Scheduler) is running...", flush=True)
     bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
