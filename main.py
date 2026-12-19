@@ -366,4 +366,316 @@ def handle_myip(message: types.Message):
 @bot.message_handler(commands=["debug"])
 def handle_debug(message: types.Message):
     """Owner အတွက် ALU API ၏ Raw JSON စစ်ကြည့်ရန်"""
-    if not is_owner(
+    if not is_owner(message.from_user.id):
+        return
+
+    user_id, server_id = extract_id_server(message.text or "")
+    if not user_id or not server_id:
+        bot.reply_to(message, "ပုံစံ: <code>/debug 38893817 2064</code>")
+        return
+
+    wait_msg = bot.reply_to(message, "🔍 ALU API ကို စစ်ဆေးနေပါတယ်...")
+    res = check_via_alu(user_id, server_id, caller_is_owner=True)
+    summary = {
+        "alu_api_key_set": bool(ALU_API_KEY),
+        "endpoint": ALU_API_URL,
+        "result": res.get("raw") or res.get("error"),
+    }
+    pretty = json.dumps(summary, indent=2, ensure_ascii=False)[:3500]
+    bot.edit_message_text(
+        f"<b>ALU API Debug Result:</b>\n<pre>{html.escape(pretty)}</pre>",
+        chat_id=message.chat.id,
+        message_id=wait_msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["broadcast"])
+def handle_broadcast(message: types.Message):
+    if not is_owner(message.from_user.id):
+        bot.reply_to(message, f"{pe('no')} ဒီ command ကို Owner ပဲ သုံးလို့ရပါတယ်။")
+        return
+
+    user_ids = db.get_all_user_ids()
+    if not user_ids:
+        bot.reply_to(message, "Database ထဲမှာ User မရှိသေးပါ။")
+        return
+
+    reply_msg = message.reply_to_message
+    text_body = None
+    adjusted_entities = None
+
+    if not reply_msg:
+        match = re.match(r"^/broadcast(?:@\w+)?\s+", message.text or "")
+        if not match:
+            bot.reply_to(
+                message,
+                f"{pe('megaphone')} <b>Broadcast အသုံးပြုနည်း (Owner Only)</b>\n\n"
+                "၁။ ပုံ/ဗီဒီယို/Premium Emoji ပါတဲ့ မည်သည့် Message ကိုမဆို <b>Reply</b> ထောက်ပြီး <code>/broadcast</code> ရိုက်ပါ။\n"
+                "၂။ သို့မဟုတ် <code>/broadcast မင်္ဂလာပါ</code> လို့ တိုက်ရိုက်ရိုက်ပို့ပါ။",
+            )
+            return
+
+        prefix_len = len(match.group(0))
+        text_body = message.text[prefix_len:]
+        if message.entities:
+            adjusted_entities = []
+            for ent in message.entities:
+                if ent.offset >= prefix_len:
+                    adjusted_entities.append(
+                        types.MessageEntity(
+                            type=ent.type,
+                            offset=ent.offset - prefix_len,
+                            length=ent.length,
+                            url=ent.url,
+                            user=ent.user,
+                            language=ent.language,
+                            custom_emoji_id=ent.custom_emoji_id,
+                        )
+                    )
+
+    status_msg = bot.reply_to(
+        message,
+        f"{pe('megaphone')} User <b>{len(user_ids)}</b> ယောက်ဆီ Broadcast စတင်ပို့နေပါပြီ...",
+    )
+
+    success = 0
+    failed = 0
+
+    for uid in user_ids:
+        try:
+            if reply_msg:
+                bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=message.chat.id,
+                    message_id=reply_msg.message_id,
+                )
+            else:
+                bot.send_message(
+                    chat_id=uid,
+                    text=text_body,
+                    entities=adjusted_entities,
+                    parse_mode=None,
+                )
+            success += 1
+        except Exception:
+            failed += 1
+        time.sleep(0.05)
+
+    bot.edit_message_text(
+        f"{pe('megaphone')} <b>Broadcast ပြီးဆုံးပါပြီ</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 <b>စုစုပေါင်း:</b> {len(user_ids)}\n"
+        f"{pe('ok')} <b>အောင်မြင်:</b> {success}\n"
+        f"{pe('no')} <b>မအောင်မြင်/Blocked:</b> {failed}\n"
+        f"{pe('time')} <b>Time:</b> <code>{now_mmt_str()}</code>",
+        chat_id=message.chat.id,
+        message_id=status_msg.message_id,
+    )
+
+
+@bot.message_handler(commands=["stats"])
+def handle_stats(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+    s = db.get_stats()
+    alu_state = "✅ ချိတ်ထားပြီး" if ALU_API_KEY else "❌ ALU_API_KEY မထည့်ရသေး"
+    bot.reply_to(
+        message,
+        f"{pe('game')} <b>Bot User စာရင်း</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👥 စုစုပေါင်း: <b>{s['total']}</b>\n"
+        f"{pe('ok')} ခွင့်ပြုပြီး (Approved): <b>{s['approved']}</b>\n"
+        f"⏳ စောင့်ဆိုင်းဆဲ (Pending): <b>{s['pending']}</b>\n"
+        f"{pe('no')} ငြင်းပယ်ပြီး (Rejected): <b>{s['rejected']}</b>\n"
+        f"🔑 <b>ALU API:</b> {alu_state}",
+    )
+
+
+@bot.message_handler(commands=["pending"])
+def handle_pending(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+    rows = db.get_users_by_status("pending")
+    if not rows:
+        bot.reply_to(message, "ခွင့်ပြုချက်စောင့်နေသူ မရှိပါ။")
+        return
+
+    lines = ["<b>⏳ ခွင့်ပြုချက် စောင့်ဆိုင်းနေသူများ</b>\n"]
+    for uid, uname, fname in rows[:30]:
+        u_str = f"@{uname}" if uname else "-"
+        lines.append(f"• {html.escape(fname)} ({html.escape(u_str)}) — <code>{uid}</code>")
+    lines.append("\nခွင့်ပြုရန်: <code>/approve USER_ID</code>")
+    bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["approve", "revoke"])
+def handle_manual_access(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        bot.reply_to(
+            message,
+            "ပုံစံ: <code>/approve 123456789</code> သို့မဟုတ် <code>/revoke 123456789</code>",
+        )
+        return
+
+    target_id = int(parts[1])
+    cmd = parts[0].lstrip("/").split("@")[0]
+
+    if cmd == "approve":
+        db.set_user_status(target_id, "approved")
+        bot.reply_to(message, f"{pe('ok')} User <code>{target_id}</code> ကို အသုံးပြုခွင့် ပေးလိုက်ပါပြီ။")
+        try:
+            bot.send_message(target_id, f"{pe('ok')} Owner က သင့်ကို Bot အသုံးပြုခွင့် ပေးလိုက်ပါပြီ။")
+        except Exception:
+            pass
+    else:
+        db.set_user_status(target_id, "rejected")
+        bot.reply_to(message, f"{pe('no')} User <code>{target_id}</code> ၏ အသုံးပြုခွင့်ကို ရုပ်သိမ်းလိုက်ပါပြီ။")
+
+
+@bot.message_handler(commands=["emojiid"])
+def handle_emoji_id(message: types.Message):
+    """Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး /emojiid ရိုက်ရင် ID ထုတ်ပေးသည်"""
+    if not is_owner(message.from_user.id):
+        return
+
+    target = message.reply_to_message or message
+    entities = target.entities or target.caption_entities or []
+    found = [e.custom_emoji_id for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
+
+    if not found:
+        bot.reply_to(
+            message,
+            "Premium Emoji ပါတဲ့ message ကို Reply ထောက်ပြီး <code>/emojiid</code> လို့ ရိုက်ပါ။",
+        )
+        return
+
+    lines = ["<b>✨ တွေ့ရှိသော Premium Emoji IDs:</b>"]
+    for eid in found:
+        lines.append(f"• <code>{eid}</code>")
+    bot.reply_to(message, "\n".join(lines))
+
+
+# ==========================================
+# USER COMMANDS & MLBB CHECKER
+# ==========================================
+@bot.message_handler(commands=["start", "help"])
+def handle_start(message: types.Message):
+    register_user(message.from_user)
+
+    if not is_allowed(message.from_user.id):
+        send_access_gate(message)
+        return
+
+    text = (
+        f"{pe('game')} <b>MLBB ID Checker Bot</b>\n\n"
+        "စစ်ဆေးရန် User ID နဲ့ Server ID ကို အောက်ပါပုံစံအတိုင်း ပို့ပေးပါ:\n"
+        "• <code>/check 123456789 1234</code>\n"
+        "• <code>123456789 (1234)</code>\n"
+        "• <code>123456789 1234</code>"
+    )
+
+    if is_owner(message.from_user.id):
+        text += (
+            "\n\n<b>👑 Owner Commands:</b>\n"
+            "• <code>/broadcast</code> — User အားလုံးဆီ စာ/မီဒီယာ ပို့ရန်\n"
+            "• <code>/stats</code> — User စာရင်းနှင့် API Status ကြည့်ရန်\n"
+            "• <code>/pending</code> — ခွင့်ပြုချက်စောင့်နေသူများ ကြည့်ရန်\n"
+            "• <code>/approve ID</code> / <code>/revoke ID</code>\n"
+            "• <code>/emojiid</code> — Premium Emoji ID ရှာရန်\n"
+            "• <code>/myip</code> — ALU IP Whitelist အတွက် Server IP ကြည့်ရန်\n"
+            "• <code>/debug ID SERVER</code> — ALU API Response စစ်ရန်"
+        )
+
+    bot.reply_to(message, text)
+
+
+@bot.message_handler(commands=["check"])
+def handle_check_command(message: types.Message):
+    process_check(message)
+
+
+@bot.message_handler(func=lambda m: m.text is not None and not m.text.startswith("/"))
+def handle_plain_text(message: types.Message):
+    register_user(message.from_user)
+    user_id, server_id = extract_id_server(message.text)
+    if user_id and server_id:
+        process_check(message)
+
+
+def process_check(message: types.Message):
+    uid = message.from_user.id
+    register_user(message.from_user)
+
+    if not is_allowed(uid):
+        send_access_gate(message)
+        return
+
+    if not is_owner(uid):
+        now = time.time()
+        if now - user_cooldown.get(uid, 0) < COOLDOWN_SECONDS:
+            bot.reply_to(message, "ခဏစောင့်ပြီးမှ ထပ်စစ်ပေးပါ ⏳")
+            return
+        user_cooldown[uid] = now
+
+    user_id, server_id = extract_id_server(message.text or "")
+    if not user_id or not server_id:
+        bot.reply_to(
+            message,
+            "ပုံစံမမှန်ပါ။ ဥပမာ: <code>/check 123456789 1234</code> လို့ ရိုက်ထည့်ပါ။",
+        )
+        return
+
+    wait_msg = bot.reply_to(message, f"{pe('search')} စစ်ဆေးနေပါတယ်...")
+    result = check_via_alu(user_id, server_id, caller_is_owner=is_owner(uid))
+
+    if not result["ok"]:
+        bot.edit_message_text(
+            f"⚠️ {html.escape(result['error'])}",
+            chat_id=message.chat.id,
+            message_id=wait_msg.message_id,
+        )
+        return
+
+    checked_time = now_mmt_str()
+    safe_nick = html.escape(result["nickname"])
+    safe_region = html.escape(result["region"])
+
+    # Telegram Chat တွင် ပြမည့် ပြေစာ (HTML + Premium Emoji)
+    receipt_html = (
+        f"{pe('game')} <b>MLBB Account Receipt</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{pe('id')} <b>User ID:</b> <code>{result['user_id']} ({result['server_id']})</code>\n"
+        f"{pe('user')} <b>Nickname:</b> <code>{safe_nick}</code>\n"
+        f"{pe('region')} <b>Region:</b> <code>{safe_region}</code>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{pe('time')} <b>Date &amp; Time:</b> <code>{checked_time}</code>"
+    )
+
+    # Copy ခလုတ်နှိပ်လျှင် Clipboard ထဲ ကူးပေးမည့် ပြေစာစာသား
+    plain_receipt = (
+        "MLBB Account Receipt\n"
+        f"User ID: {result['user_id']} ({result['server_id']})\n"
+        f"Nickname: {result['nickname']}\n"
+        f"Region: {result['region']}\n"
+        f"Date & Time: {checked_time}"
+    )
+
+    bot.edit_message_text(
+        receipt_html,
+        chat_id=message.chat.id,
+        message_id=wait_msg.message_id,
+        reply_markup=build_copy_markup(plain_receipt),
+    )
+
+
+# ==========================================
+# ENTRY POINT
+# ==========================================
+if __name__ == "__main__":
+    db.init_db()
+    print("✅ MLBB Checker Bot (ALU API Only) is running...", flush=True)
+    bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
