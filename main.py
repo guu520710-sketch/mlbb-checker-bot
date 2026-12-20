@@ -32,6 +32,8 @@ OWNER_ID = int(OWNER_ID_RAW)
 # ALU API Configuration (aluu.in)
 ALU_API_KEY = os.getenv("ALU_API_KEY", "").strip()
 ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").strip()
+# Double Diamond အတွက် သီးသန့် Endpoint ရှိပါက Environment tab တွင် ALU_BONUS_URL ထည့်နိုင်သည်
+ALU_BONUS_URL = os.getenv("ALU_BONUS_URL", "").strip()
 
 # SQLite Database Path (database.py နှင့် တစ်ဖိုင်တည်း သုံးမည်)
 DB_PATH = getattr(
@@ -491,10 +493,155 @@ def send_access_gate(message: types.Message) -> None:
 
 
 # ==========================================
+# FIRST TOP-UP BONUS (DOUBLE DIAMOND) PARSER
+# ==========================================
+def format_bonus_status(val, invert: bool = False) -> str:
+    """Double Diamond status ကို Premium Emoji (✅ / ❎) ဖြင့် ပြောင်းပေးသည်"""
+    if isinstance(val, bool):
+        available = (not val) if invert else val
+        return f"{pe('ok')} ရနိုင်သေးသည်" if available else f"{pe('no')} ဝယ်ပြီးပြီ"
+
+    if isinstance(val, (int, float)) and val in (0, 1):
+        available = (val == 0) if invert else (val == 1)
+        return f"{pe('ok')} ရနိုင်သေးသည်" if available else f"{pe('no')} ဝယ်ပြီးပြီ"
+
+    s = str(val or "").strip()
+    low = s.lower()
+
+    if low in ("true", "1", "yes", "available", "unused", "eligible", "ok", "active", "not_used", "not used", "can_buy", "2x", "double"):
+        available = not invert
+        return f"{pe('ok')} ရနိုင်သေးသည်" if available else f"{pe('no')} ဝယ်ပြီးပြီ"
+
+    if low in ("false", "0", "no", "used", "claimed", "unavailable", "sold_out", "bought", "reached", "limit", "expired", "inactive", "normal"):
+        available = invert
+        return f"{pe('ok')} ရနိုင်သေးသည်" if available else f"{pe('no')} ဝယ်ပြီးပြီ"
+
+    return f"<code>{html.escape(s)}</code>" if s else "-"
+
+
+def format_bonus_item_dict(item: dict) -> str:
+    """List ထဲမှ Double Diamond item dict တစ်ခုချင်းစီကို စာကြောင်းဖွဲ့ပေးသည်"""
+    label = (
+        item.get("title")
+        or item.get("name")
+        or item.get("pack")
+        or item.get("package")
+        or item.get("tier")
+        or item.get("diamonds")
+        or item.get("diamond")
+        or item.get("amount")
+        or item.get("label")
+    )
+    if label is None:
+        return ""
+
+    # 'used' / 'claimed' / 'reached_limit' ကဲ့သို့ True ဖြစ်လျှင် သုံးပြီးပြီဟု အဓိပ္ပာယ်ရသော key များ
+    for neg_key in ("used", "is_used", "claimed", "is_claimed", "reached_limit", "limit_reached", "is_limit", "bought"):
+        if neg_key in item and item[neg_key] is not None:
+            return f"• <b>{html.escape(str(label))}:</b> {format_bonus_status(item[neg_key], invert=True)}"
+
+    # 'available' / 'eligible' / 'bonus' ကဲ့သို့ True ဖြစ်လျှင် ကျန်သေးသည်ဟု အဓိပ္ပာယ်ရသော key များ
+    for pos_key in ("available", "is_available", "eligible", "has_bonus", "bonus", "double", "can_buy", "status", "active"):
+        if pos_key in item and item[pos_key] is not None:
+            return f"• <b>{html.escape(str(label))}:</b> {format_bonus_status(item[pos_key], invert=False)}"
+
+    return f"• <b>{html.escape(str(label))}</b>"
+
+
+def extract_bonus_lines(data: dict) -> list:
+    """API JSON မှ First Top-up / Double Diamond (2x) အချက်အလက်များကို ဆွဲထုတ်ပေးသည်"""
+    if not isinstance(data, dict):
+        return []
+
+    payload = data.get("data") if isinstance(data.get("data"), dict) else data
+    sources = [payload]
+    if payload is not data:
+        sources.append(data)
+
+    bonus_keys = (
+        "double_diamond",
+        "double_diamonds",
+        "first_topup",
+        "first_top_up",
+        "first_recharge",
+        "first_recharge_bonus",
+        "recharge_bonus",
+        "double_bonus",
+        "bonus",
+        "bonuses",
+        "packages",
+        "packs",
+        "tiers",
+        "items",
+        "goods",
+        "products",
+    )
+
+    raw_bonus = None
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in bonus_keys:
+            val = src.get(key)
+            if val is not None and val != "" and val != [] and val != {}:
+                raw_bonus = val
+                break
+        if raw_bonus is not None:
+            break
+
+    # Key သီးသန့်မပါဘဲ payload ထဲမှာ 50/150/250/500 tier များ တိုက်ရိုက်ပါနေလျှင် စစ်မည်
+    if raw_bonus is None and isinstance(payload, dict):
+        direct_tiers = {}
+        for k, v in payload.items():
+            if re.match(r"^(50|150|250|500)(\s*\+\s*\1)?(\s*d(iamonds?)?)?$", str(k).strip(), re.IGNORECASE):
+                direct_tiers[k] = v
+        if direct_tiers:
+            raw_bonus = direct_tiers
+
+    if raw_bonus is None:
+        return []
+
+    lines = []
+
+    if isinstance(raw_bonus, bool):
+        lines.append(f"• <b>2x Bonus:</b> {format_bonus_status(raw_bonus)}")
+    elif isinstance(raw_bonus, str):
+        lines.append(f"• <b>2x Bonus:</b> {format_bonus_status(raw_bonus)}")
+    elif isinstance(raw_bonus, dict):
+        # Nested list သို့မဟုတ် dict ဖြစ်နေလျှင် ထပ်ဖွင့်စစ်မည်
+        for k, v in raw_bonus.items():
+            if isinstance(v, dict):
+                line = format_bonus_item_dict({"title": k, **v})
+                if line:
+                    lines.append(line)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        line = format_bonus_item_dict(item)
+                        if line:
+                            lines.append(line)
+                    else:
+                        lines.append(f"• <code>{html.escape(str(item))}</code>")
+            else:
+                invert = any(w in str(k).lower() for w in ("used", "claimed", "limit"))
+                lines.append(f"• <b>{html.escape(str(k))}:</b> {format_bonus_status(v, invert=invert)}")
+    elif isinstance(raw_bonus, list):
+        for item in raw_bonus:
+            if isinstance(item, dict):
+                line = format_bonus_item_dict(item)
+                if line:
+                    lines.append(line)
+            else:
+                lines.append(f"• <code>{html.escape(str(item))}</code>")
+
+    return lines[:10]
+
+
+# ==========================================
 # ALU API CHECKER
 # ==========================================
 def check_via_alu(user_id: str, server_id: str, caller_is_owner: bool = False) -> dict:
-    """ALU API (aluu.in) မှတစ်ဆင့် MLBB Nickname နှင့် Region/Country စစ်ဆေးခြင်း"""
+    """ALU API (aluu.in) မှတစ်ဆင့် Nickname, Region နှင့် First Top-up (2x Bonus) စစ်ဆေးခြင်း"""
     if not ALU_API_KEY:
         err = (
             "ALU_API_KEY မထည့်ရသေးပါ။ Bot-Hosting Environment tab တွင် ALU_API_KEY ထည့်ပေးပါ။"
@@ -573,13 +720,29 @@ def check_via_alu(user_id: str, server_id: str, caller_is_owner: bool = False) -
         or "-"
     )
 
+    # First Top-up / Double Diamond အချက်အလက် ဆွဲထုတ်ခြင်း
+    bonus_lines = extract_bonus_lines(data)
+    bonus_raw = None
+
+    # ပင်မ endpoint တွင် 2x Bonus မပါဘဲ ALU_BONUS_URL သီးသန့်ထည့်ထားလျှင် ထပ်ခေါ်စစ်မည်
+    if not bonus_lines and ALU_BONUS_URL and ALU_BONUS_URL != ALU_API_URL:
+        try:
+            b_resp = requests.get(ALU_BONUS_URL, params=params, headers=headers, timeout=15)
+            bonus_raw = b_resp.json() if b_resp.content else {}
+            if b_resp.status_code < 400 and isinstance(bonus_raw, dict):
+                bonus_lines = extract_bonus_lines(bonus_raw)
+        except Exception as e:
+            bonus_raw = {"error": str(e)}
+
     return {
         "ok": True,
         "user_id": user_id,
         "server_id": server_id,
         "nickname": str(nickname).strip(),
         "region": str(region).strip(),
+        "bonus_lines": bonus_lines,
         "raw": data,
+        "bonus_raw": bonus_raw,
     }
 
 
@@ -697,7 +860,6 @@ def handle_daily_schedule_cmd(message: types.Message, slot: str, cmd_name: str, 
     args_stripped = args.strip()
     reply_msg = message.reply_to_message
 
-    # Argument မပါလျှင် လက်ရှိ setting နှင့် သုံးနည်း ပြပေးမည်
     if not args_stripped:
         cur = get_schedule(slot)
         if cur and cur["enabled"]:
@@ -731,13 +893,11 @@ def handle_daily_schedule_cmd(message: types.Message, slot: str, cmd_name: str, 
         )
         return
 
-    # ပိတ်ရန် (/mnmsg off သို့မဟုတ် /gnmsg off)
     if args_stripped.lower() in ("off", "stop", "disable", "cancel"):
         disable_schedule(slot)
         bot.reply_to(message, f"{pe('ok')} <b>{title}</b> Auto ပို့ခြင်းကို ပိတ်လိုက်ပါပြီ။")
         return
 
-    # အချိန်နှင့် စာသား ခွဲထုတ်ခြင်း
     hhmm, body_text, time_consumed = parse_schedule_time(args)
     if not hhmm:
         bot.reply_to(
@@ -842,7 +1002,9 @@ def handle_debug(message: types.Message):
     summary = {
         "alu_api_key_set": bool(ALU_API_KEY),
         "endpoint": ALU_API_URL,
+        "bonus_endpoint": ALU_BONUS_URL or "(using main endpoint)",
         "result": res.get("raw") or res.get("error"),
+        "bonus_raw": res.get("bonus_raw"),
     }
     pretty = json.dumps(summary, indent=2, ensure_ascii=False)[:3500]
     bot.edit_message_text(
@@ -1042,7 +1204,7 @@ def handle_start(message: types.Message):
         return
 
     text = (
-        f"{pe('game')} <b>MLBB ID Checker Bot</b>\n\n"
+        f"{pe('game')} <b>MLBB ID &amp; 2x Bonus Checker Bot</b>\n\n"
         "စစ်ဆေးရန် User ID နဲ့ Server ID ကို အောက်ပါပုံစံအတိုင်း ပို့ပေးပါ:\n"
         "• <code>/check 123456789 1234</code>\n"
         "• <code>123456789 (1234)</code>\n"
@@ -1117,18 +1279,30 @@ def process_check(message: types.Message):
     safe_nick = html.escape(result["nickname"])
     safe_region = html.escape(format_region(result["region"]))
 
-    receipt_html = (
-        f"{pe('game')} <b>MLBB Account Receipt</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"{pe('id')} <b>User ID:</b> <code>{result['user_id']} ({result['server_id']})</code>\n"
-        f"{pe('user')} <b>Nickname:</b> <code>{safe_nick}</code>\n"
-        f"{pe('region')} <b>Region:</b> {safe_region}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"{pe('time')} <b>Date &amp; Time:</b> <code>{checked_time}</code>"
+    receipt_lines = [
+        f"{pe('game')} <b>MLBB Account Receipt</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"{pe('id')} <b>User ID:</b> <code>{result['user_id']} ({result['server_id']})</code>",
+        f"{pe('user')} <b>Nickname:</b> <code>{safe_nick}</code>",
+        f"{pe('region')} <b>Region:</b> {safe_region}",
+        "━━━━━━━━━━━━━━━━━━",
+        "💎 <b>First Top-up (2x Bonus):</b>",
+    ]
+
+    if result.get("bonus_lines"):
+        receipt_lines.extend(result["bonus_lines"])
+    else:
+        receipt_lines.append("• <i>အချက်အလက် မတွေ့ပါ</i>")
+
+    receipt_lines.extend(
+        [
+            "━━━━━━━━━━━━━━━━━━",
+            f"{pe('time')} <b>Date &amp; Time:</b> <code>{checked_time}</code>",
+        ]
     )
 
     bot.edit_message_text(
-        receipt_html,
+        "\n".join(receipt_lines),
         chat_id=message.chat.id,
         message_id=wait_msg.message_id,
         reply_markup=build_copy_markup(result["user_id"], result["server_id"]),
@@ -1142,5 +1316,5 @@ if __name__ == "__main__":
     db.init_db()
     init_schedule_db()
     threading.Thread(target=schedule_worker, daemon=True).start()
-    print("✅ MLBB Checker Bot (ALU API + Auto Scheduler) is running...", flush=True)
+    print("✅ MLBB Checker Bot (ALU API + 2x Bonus + Scheduler) is running...", flush=True)
     bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
