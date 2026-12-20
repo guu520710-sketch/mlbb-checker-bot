@@ -31,9 +31,8 @@ OWNER_ID = int(OWNER_ID_RAW)
 
 # ALU API Configuration (aluu.in)
 ALU_API_KEY = os.getenv("ALU_API_KEY", "").strip()
-ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").strip()
-# Double Diamond အတွက် သီးသန့် Endpoint ရှိပါက Environment tab တွင် ALU_BONUS_URL ထည့်နိုင်သည်
-ALU_BONUS_URL = os.getenv("ALU_BONUS_URL", "").strip()
+ALU_API_URL = os.getenv("ALU_API_URL", "https://aluu.in/api/check/mlbb-check").strip(" ()\"'")
+ALU_BONUS_URL = os.getenv("ALU_BONUS_URL", "https://aluu.in/api/check/mlbb-bonus-check").strip(" ()\"'")
 
 # SQLite Database Path (database.py နှင့် တစ်ဖိုင်တည်း သုံးမည်)
 DB_PATH = getattr(
@@ -535,12 +534,10 @@ def format_bonus_item_dict(item: dict) -> str:
     if label is None:
         return ""
 
-    # 'used' / 'claimed' / 'reached_limit' ကဲ့သို့ True ဖြစ်လျှင် သုံးပြီးပြီဟု အဓိပ္ပာယ်ရသော key များ
-    for neg_key in ("used", "is_used", "claimed", "is_claimed", "reached_limit", "limit_reached", "is_limit", "bought"):
+    for neg_key in ("reached_limit", "limit_reached", "is_limit", "used", "is_used", "claimed", "is_claimed", "bought"):
         if neg_key in item and item[neg_key] is not None:
             return f"• <b>{html.escape(str(label))}:</b> {format_bonus_status(item[neg_key], invert=True)}"
 
-    # 'available' / 'eligible' / 'bonus' ကဲ့သို့ True ဖြစ်လျှင် ကျန်သေးသည်ဟု အဓိပ္ပာယ်ရသော key များ
     for pos_key in ("available", "is_available", "eligible", "has_bonus", "bonus", "double", "can_buy", "status", "active"):
         if pos_key in item and item[pos_key] is not None:
             return f"• <b>{html.escape(str(label))}:</b> {format_bonus_status(item[pos_key], invert=False)}"
@@ -559,6 +556,7 @@ def extract_bonus_lines(data: dict) -> list:
         sources.append(data)
 
     bonus_keys = (
+        "bonus_limit",
         "double_diamond",
         "double_diamonds",
         "first_topup",
@@ -589,7 +587,6 @@ def extract_bonus_lines(data: dict) -> list:
         if raw_bonus is not None:
             break
 
-    # Key သီးသန့်မပါဘဲ payload ထဲမှာ 50/150/250/500 tier များ တိုက်ရိုက်ပါနေလျှင် စစ်မည်
     if raw_bonus is None and isinstance(payload, dict):
         direct_tiers = {}
         for k, v in payload.items():
@@ -608,7 +605,6 @@ def extract_bonus_lines(data: dict) -> list:
     elif isinstance(raw_bonus, str):
         lines.append(f"• <b>2x Bonus:</b> {format_bonus_status(raw_bonus)}")
     elif isinstance(raw_bonus, dict):
-        # Nested list သို့မဟုတ် dict ဖြစ်နေလျှင် ထပ်ဖွင့်စစ်မည်
         for k, v in raw_bonus.items():
             if isinstance(v, dict):
                 line = format_bonus_item_dict({"title": k, **v})
@@ -720,17 +716,19 @@ def check_via_alu(user_id: str, server_id: str, caller_is_owner: bool = False) -
         or "-"
     )
 
-    # First Top-up / Double Diamond အချက်အလက် ဆွဲထုတ်ခြင်း
     bonus_lines = extract_bonus_lines(data)
     bonus_raw = None
 
-    # ပင်မ endpoint တွင် 2x Bonus မပါဘဲ ALU_BONUS_URL သီးသန့်ထည့်ထားလျှင် ထပ်ခေါ်စစ်မည်
     if not bonus_lines and ALU_BONUS_URL and ALU_BONUS_URL != ALU_API_URL:
         try:
             b_resp = requests.get(ALU_BONUS_URL, params=params, headers=headers, timeout=15)
             bonus_raw = b_resp.json() if b_resp.content else {}
             if b_resp.status_code < 400 and isinstance(bonus_raw, dict):
                 bonus_lines = extract_bonus_lines(bonus_raw)
+                b_payload = bonus_raw.get("data") if isinstance(bonus_raw.get("data"), dict) else bonus_raw
+                clean_nick = b_payload.get("username") or bonus_raw.get("username")
+                if clean_nick and "+" in str(nickname) and "+" not in str(clean_nick):
+                    nickname = clean_nick
         except Exception as e:
             bonus_raw = {"error": str(e)}
 
