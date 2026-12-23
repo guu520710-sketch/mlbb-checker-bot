@@ -11,7 +11,14 @@ POSTGRES_URL = (
 ).strip()
 
 USE_POSTGRES = bool(POSTGRES_URL)
-SQLITE_PATH = "/tmp/bot_data.db"
+
+# Vercel တွင် /tmp ကိုသုံးပြီး PythonAnywhere တွင် Project Folder ထဲ၌ မပျက်ဘဲသိမ်းမည်
+if os.getenv("VERCEL"):
+    SQLITE_PATH = "/tmp/bot_data.db"
+else:
+    SQLITE_PATH = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "bot_data.db"
+    )
 
 if USE_POSTGRES:
     import psycopg2
@@ -115,7 +122,11 @@ def init_db() -> None:
 
 
 def get_db_mode() -> str:
-    return "PostgreSQL (Neon)" if USE_POSTGRES else "SQLite (/tmp - Temporary)"
+    if USE_POSTGRES:
+        return "PostgreSQL (Neon)"
+    if os.getenv("VERCEL"):
+        return "SQLite (/tmp - Temporary)"
+    return "SQLite (bot_data.db - Persistent)"
 
 
 # ==========================================
